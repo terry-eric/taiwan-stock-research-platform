@@ -3,7 +3,7 @@ name: TPEx official sync
 on:
   schedule:
     # 18:20 Asia/Taipei, after the Worker’s TWSE-only 18:00 update.
-    - cron: "20 10 * * 1-5"
+    - cron: "20 10 * * 1,2,3,4,5"
   workflow_dispatch:
 
 permissions:
