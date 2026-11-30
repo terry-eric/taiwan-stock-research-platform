@@ -83,7 +83,12 @@ async function post(path, payload) {
     body: JSON.stringify(payload),
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(`${path} failed ${response.status}: ${body.error || "unknown error"}`);
+  if (!response.ok) {
+    const error = new Error(`${path} failed with HTTP ${response.status}`);
+    error.httpStatus = response.status;
+    error.rayId = response.headers.get("cf-ray");
+    throw error;
+  }
   if (!body.data || typeof body.data !== 'object') throw new Error(`${path} returned an invalid import result`);
   return body.data;
 }
@@ -148,7 +153,7 @@ function latestDate(rows) {
   return rows.reduce((latest, row) => !latest || row.trade_date > latest ? row.trade_date : latest, null);
 }
 
-export async function runSync({load = officialJson, send = post, log = console.log} = {}) {
+export async function runSync({load = officialJson, send = post, log = console.log, retryCompletion = false} = {}) {
   const jobs = [
     ['dailyPrice','daily-price',normalizeOtcPrice], ['emergingPrice','daily-price',normalizeEmergingPrice],
     ['valuation','stock-valuation',normalizeValuation], ['institutional','institutional-flow',normalizeInstitutional],
@@ -172,10 +177,10 @@ export async function runSync({load = officialJson, send = post, log = console.l
       // Recompute once when uncertain, rather than silently leaving stale scores.
       uncertainWrite ||= posting;
       errors.push(name);
-      log(JSON.stringify({event:'tpex_job_failed',source:name,phase:posting?'import':'download',reason:error.name}));
+      log(JSON.stringify({event:'tpex_job_failed',source:name,phase:posting?'import':'download',reason:error.name,http_status:error.httpStatus,cf_ray:error.rayId}));
     }
   }
-  if (changed || uncertainWrite) results.scores = await send('/api/tpex-sync/complete', {});
+  if (changed || uncertainWrite || (retryCompletion && !errors.length)) results.scores = await send('/api/tpex-sync/complete', {});
   log(JSON.stringify({event:'tpex_external_sync',changed,uncertainWrite,errors,results}));
   if (errors.length) throw new Error('Failed sources: ' + errors.join(', '));
   return {changed,results};
@@ -183,5 +188,5 @@ export async function runSync({load = officialJson, send = post, log = console.l
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (!TPEX_SYNC_TOKEN) throw new Error('TPEX_SYNC_TOKEN is required');
-  await runSync();
+  await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
 }

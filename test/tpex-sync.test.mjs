@@ -48,3 +48,15 @@ test('unchanged imports skip recomputation; uncertain writes recompute without P
   assert.equal(sent.length,5);
   assert.ok(sent.at(-1).endsWith('/complete'));
 });
+
+test('a retried workflow completes unchanged imports exactly once', async () => {
+  const calls = [];
+  await runSync({
+    retryCompletion: true,
+    load: async () => fixture,
+    send: async path => { calls.push(path); return {changed: 0}; },
+    log: () => {},
+  });
+  assert.equal(calls.length, 5);
+  assert.equal(calls.at(-1), '/api/tpex-sync/complete');
+});
