@@ -1762,6 +1762,7 @@ function isAdminAuthorized(request, env) {
 }
 
 const TPEX_SYNC_PATHS = new Set([
+  "/api/tpex-sync/close-status",
   "/api/tpex-sync/daily-price",
   "/api/tpex-sync/stock-valuation",
   "/api/tpex-sync/institutional-flow",
@@ -10820,6 +10821,12 @@ export default {
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } });
       }
 
+      if (url.pathname === "/api/tpex-sync/close-status" && request.method === "POST") {
+        const day = taipeiDateKey();
+        const row = await db.prepare("select status,latest_data_date,covered_stocks,expected_stocks from data_quality_status where data_type='daily_price' and market_scope='上櫃' and is_demo=0 order by updated_at desc,id desc limit 1").first();
+        const ready = row?.status === "success" && row.latest_data_date === day && row.expected_stocks > 0 && row.covered_stocks >= 0.8 * row.expected_stocks;
+        return jsonWithHeaders({data:{day, otc_ready:ready, expected_stocks:await expectedStockCount(db, "上櫃")}}, {"cache-control":"no-store"});
+      }
       if (url.pathname === "/api/tpex-sync/daily-price" && request.method === "POST") {
         const payload = await request.json().catch(() => ({}));
         const received = Array.isArray(payload.rows) ? payload.rows.slice(0, 2500) : [];

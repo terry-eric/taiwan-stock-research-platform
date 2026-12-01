@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { officialJson, runSync } from '../scripts/sync-tpex-to-cloudflare.mjs';
+import { fillMissingClose, officialJson, runSync } from '../scripts/sync-tpex-to-cloudflare.mjs';
 import { isSupportedSecurityCode, securityCodeFromInput } from '../src/security-codes.js';
 
 test('security codes preserve ETF codes without truncating invalid tokens', () => {
@@ -28,6 +28,22 @@ test('retry includes a terminated response body and is bounded', async () => {
 });
 
 const fixture = [{Date:'1150907', SecuritiesCompanyCode:'00679B',CompanyName:'ETF',Close:'30',LatestPrice:'30'}];
+test('close catch-up checks settlement first and requires confirmed same-day data', async () => {
+  const before = {day:'2026-09-07', otc_ready:false, expected_stocks:1};
+  const calls = [];
+  const send = async path => {
+    calls.push(path);
+    return {...before, otc_ready:calls.length === 3};
+  };
+  assert.equal((await fillMissingClose({send, load:async()=>fixture})).status,'imported');
+  assert.deepEqual(calls,['/api/tpex-sync/close-status','/api/tpex-sync/daily-price','/api/tpex-sync/close-status']);
+  const ready = await fillMissingClose({send:async()=>({...before,otc_ready:true}),load:assert.fail});
+  assert.equal(ready.status,'already_ready');
+  const stale = await fillMissingClose({send:async path=>{assert.match(path,/close-status$/);return before}, load:async()=>[{...fixture[0],Date:'1150904'}]});
+  assert.equal(stale.status,'official_date_pending');
+  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>[...fixture,...fixture]}),/Incomplete/);
+  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>fixture}),/not confirmed/);
+});
 test('one failed source does not prevent other imports; completion runs once', async () => {
   const sent=[];
   await assert.rejects(runSync({

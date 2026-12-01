@@ -186,7 +186,29 @@ export async function runSync({load = officialJson, send = post, log = console.l
   return {changed,results};
 }
 
+export async function fillMissingClose({load = officialJson, send = post} = {}) {
+  const statusPath = '/api/tpex-sync/close-status';
+  const before = await send(statusPath, {});
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(before.day) || typeof before.otc_ready !== 'boolean') {
+    throw new Error('Invalid OTC close status');
+  }
+  if (before.otc_ready) return {status:'already_ready', day:before.day};
+  const rows = (await load(SOURCES.dailyPrice)).map(normalizeOtcPrice).filter(Boolean);
+  if (!rows.length || rows.some(r => r.trade_date !== before.day)) {
+    return {status:'official_date_pending',day:before.day};
+  }
+  if (!(before.expected_stocks > 0) || new Set(rows.map(r => r.stock_code)).size !== rows.length ||
+      rows.filter(r => r.close_price > 0).length < 0.8 * before.expected_stocks) {
+    throw new Error('Incomplete OTC close snapshot for ' + before.day);
+  }
+  await send('/api/tpex-sync/daily-price', {rows, latest_data_date:before.day});
+  const after = await send(statusPath, {});
+  if (after.day !== before.day || !after.otc_ready) throw new Error('OTC close import not confirmed');
+  return {status:'imported', day:before.day, rows:rows.length};
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (!TPEX_SYNC_TOKEN) throw new Error('TPEX_SYNC_TOKEN is required');
-  await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
+  if (process.env.TPEX_CLOSE_ONLY === 'true') console.log(JSON.stringify(await fillMissingClose()));
+  else await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
 }
