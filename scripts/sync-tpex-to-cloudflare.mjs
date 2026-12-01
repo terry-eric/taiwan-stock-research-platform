@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { auditAfterClose } from './check-published-picks.mjs';
 import { isSupportedSecurityCode } from '../src/security-codes.js';
 const WORKER_BASE_URL = String(process.env.WORKER_BASE_URL || "https://claw.terry878.org").replace(/\/$/, "");
 const TPEX_SYNC_TOKEN = String(process.env.TPEX_SYNC_TOKEN || "");
@@ -34,7 +35,7 @@ function commonStockCode(value) {
   return isSupportedSecurityCode(String(value || "").trim()) ? String(value).trim() : null;
 }
 
-export async function officialJson(url, {fetchImpl = fetch, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console.log} = {}) {
+export async function officialJson(url, {fetchImpl = fetch, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console.log, tableReport = false} = {}) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
@@ -63,7 +64,7 @@ export async function officialJson(url, {fetchImpl = fetch, sleep = ms => new Pr
         }
       } finally { reader.releaseLock(); }
       const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      if (!Array.isArray(data) || !data.length) throw Object.assign(new Error('empty or invalid official data'),{permanent:true});
+      if (tableReport ? typeof data?.stat !== 'string' : !Array.isArray(data) || !data.length) throw Object.assign(new Error('empty or invalid official data'),{permanent:true});
       log(JSON.stringify({event:'tpex_source_ready',source:url,attempt,rows:data.length}));
       return data;
     } catch(error) {
@@ -186,19 +187,54 @@ export async function runSync({load = officialJson, send = post, log = console.l
   return {changed,results};
 }
 
-export async function fillMissingClose({load = officialJson, send = post} = {}) {
+export async function datedOtcClose(day, load = officialJson) {
+  const url = new URL('https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes');
+  url.search = new URLSearchParams({date:day.replaceAll('-', '/'), type:'EW', response:'json'});
+  const report = await load(url.href, {tableReport:true});
+  if (report.stat === 'ok' && rocDateToIso(report.date) !== day) return [];
+  if (report.stat !== 'ok') {
+    if (/無資料|沒有符合條件|查無資料/.test(report.stat)) return [];
+    throw new Error('TPEx dated report unavailable');
+  }
+  const table = report.tables?.find(t => t.title === '上櫃股票行情');
+  if (!Array.isArray(table?.data) || !Array.isArray(table.fields)) throw new Error('Invalid OTC report format');
+  if (!table.data.length || rocDateToIso(table.date) !== day) return [];
+  const columns = ['代號','名稱','收盤','漲跌','開盤','最高','最低','成交股數','成交金額(元)','成交筆數'];
+  const indexes = columns.map(name => table.fields.indexOf(name));
+  if (indexes.includes(-1)) throw new Error('Missing OTC report columns');
+  return table.data.map(values => {
+    const record = Object.fromEntries(columns.map((name, i) => [name, values[indexes[i]]]));
+    const row = normalizeOtcPrice({...record, 日期:day, 股票代號:record.代號, 證券名稱:record.名稱, 成交金額:record['成交金額(元)']});
+    return row && {...row, source:'TPEx official daily report', source_url:url.href};
+  }).filter(Boolean);
+}
+
+function completeClose(rows, day, expected) {
+  return rows.length > 0 && rows.every(r => r.trade_date === day) &&
+    new Set(rows.map(r => r.stock_code)).size === rows.length &&
+    rows.filter(r => /^[1-9]\d{3}$/.test(r.stock_code) && r.close_price > 0).length >= 0.8 * expected;
+}
+
+export async function fillMissingClose({load = officialJson, loadDated = datedOtcClose, send = post, log = console.log} = {}) {
   const statusPath = '/api/tpex-sync/close-status';
   const before = await send(statusPath, {});
   if (!/^\d{4}-\d{2}-\d{2}$/.test(before.day) || typeof before.otc_ready !== 'boolean') {
     throw new Error('Invalid OTC close status');
   }
   if (before.otc_ready) return {status:'already_ready', day:before.day};
-  const rows = (await load(SOURCES.dailyPrice)).map(normalizeOtcPrice).filter(Boolean);
-  if (!rows.length || rows.some(r => r.trade_date !== before.day)) {
-    return {status:'official_date_pending',day:before.day};
+  if (!(before.expected_stocks > 0)) throw new Error('Invalid expected OTC stock count');
+  let rows;
+  try {
+    rows = (await load(SOURCES.dailyPrice)).map(normalizeOtcPrice).filter(Boolean);
+  } catch {
+    log('TPEx OpenAPI unavailable; checking dated report');
   }
-  if (!(before.expected_stocks > 0) || new Set(rows.map(r => r.stock_code)).size !== rows.length ||
-      rows.filter(r => r.close_price > 0).length < 0.8 * before.expected_stocks) {
+  if (!rows || !completeClose(rows, before.day, before.expected_stocks)) {
+    const hadCurrentRows = rows?.some(r => r.trade_date === before.day);
+    rows = await loadDated(before.day);
+    if (!rows.length && !hadCurrentRows) return {status:'official_date_pending',day:before.day};
+  }
+  if (!completeClose(rows, before.day, before.expected_stocks)) {
     throw new Error('Incomplete OTC close snapshot for ' + before.day);
   }
   await send('/api/tpex-sync/daily-price', {rows, latest_data_date:before.day});
@@ -209,6 +245,9 @@ export async function fillMissingClose({load = officialJson, send = post} = {}) 
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (!TPEX_SYNC_TOKEN) throw new Error('TPEX_SYNC_TOKEN is required');
-  if (process.env.TPEX_CLOSE_ONLY === 'true') console.log(JSON.stringify(await fillMissingClose()));
-  else await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
+  if (process.env.TPEX_CLOSE_ONLY === 'true') {
+    const close = await fillMissingClose();
+    console.log(JSON.stringify(close));
+    await auditAfterClose(close);
+  } else await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
 }

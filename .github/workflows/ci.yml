@@ -25,3 +25,4 @@ jobs:
         run: |
           node --test test/integration.test.mjs
           node --test test/security.test.mjs test/taxonomy.test.mjs
+          node --test test/tpex-sync.test.mjs test/check-published-picks.test.mjs

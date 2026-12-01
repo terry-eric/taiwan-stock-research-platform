@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fillMissingClose, officialJson, runSync } from '../scripts/sync-tpex-to-cloudflare.mjs';
+import { datedOtcClose, fillMissingClose, officialJson, runSync } from '../scripts/sync-tpex-to-cloudflare.mjs';
 import { isSupportedSecurityCode, securityCodeFromInput } from '../src/security-codes.js';
 
 test('security codes preserve ETF codes without truncating invalid tokens', () => {
@@ -28,6 +28,7 @@ test('retry includes a terminated response body and is bounded', async () => {
 });
 
 const fixture = [{Date:'1150907', SecuritiesCompanyCode:'00679B',CompanyName:'ETF',Close:'30',LatestPrice:'30'}];
+const stockFixture = [{...fixture[0],SecuritiesCompanyCode:'4174'}];
 test('close catch-up checks settlement first and requires confirmed same-day data', async () => {
   const before = {day:'2026-09-07', otc_ready:false, expected_stocks:1};
   const calls = [];
@@ -35,14 +36,51 @@ test('close catch-up checks settlement first and requires confirmed same-day dat
     calls.push(path);
     return {...before, otc_ready:calls.length === 3};
   };
-  assert.equal((await fillMissingClose({send, load:async()=>fixture})).status,'imported');
+  assert.equal((await fillMissingClose({send, load:async()=>stockFixture,loadDated:assert.fail})).status,'imported');
   assert.deepEqual(calls,['/api/tpex-sync/close-status','/api/tpex-sync/daily-price','/api/tpex-sync/close-status']);
-  const ready = await fillMissingClose({send:async()=>({...before,otc_ready:true}),load:assert.fail});
+  const ready = await fillMissingClose({send:async()=>({...before,otc_ready:true}),load:assert.fail,loadDated:assert.fail});
   assert.equal(ready.status,'already_ready');
-  const stale = await fillMissingClose({send:async path=>{assert.match(path,/close-status$/);return before}, load:async()=>[{...fixture[0],Date:'1150904'}]});
+  const stale = await fillMissingClose({send:async path=>{assert.match(path,/close-status$/);return before}, load:async()=>[{...fixture[0],Date:'1150904'}],loadDated:async()=>[]});
   assert.equal(stale.status,'official_date_pending');
-  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>[...fixture,...fixture]}),/Incomplete/);
-  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>fixture}),/not confirmed/);
+  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>[...fixture,...fixture],loadDated:async()=>[]}),/Incomplete/);
+  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>stockFixture}),/not confirmed/);
+});
+
+test('dated backup verifies both dates, maps official columns and rejects incompatible reports', async () => {
+  const day = '2026-09-07';
+  const table = {title:'上櫃股票行情',date:'115/09/07',
+    fields:['名稱','代號','收盤','開盤','漲跌','最高','最低','成交股數','成交金額(元)','成交筆數'],
+    data:[['公司','4174','30','28','+2','31','27','1,000','30,000','5']]};
+  const load = async (t, date='20260907') => datedOtcClose(day, async url => {
+    assert.equal(new URL(url).searchParams.get('date'), '2026/09/07');
+    return {stat:'ok',date,tables:[t]};
+  });
+  const [row] = await load(table);
+  assert.equal(row.turnover_value,30000);
+  assert.equal(row.stock_code,'4174');
+  assert.match(row.source_url,/dailyQuotes/);
+  assert.deepEqual(await load(table,'20260904'),[]);
+  assert.deepEqual(await load({...table,date:'115/09/04'}),[]);
+  await assert.rejects(load({...table, fields:['代號']}),/columns/);
+});
+
+test('use the archive only before posting; never repeat an ambiguous import', async () => {
+  const status = {day:'2026-09-07',otc_ready:false,expected_stocks:1};
+  let writes = 0, archives = 0;
+  const loadDated = async day => {
+    archives++;
+    return [{stock_code:'4174',trade_date:day,close_price:30}];
+  };
+  const send = async path => {
+    if (path.endsWith('close-status')) return status;
+    writes++;
+    throw new Error('lost response');
+  };
+  await assert.rejects(fillMissingClose({send, load:async()=>{throw new Error('offline')},loadDated,log:()=>{}}),/lost response/);
+  assert.equal(writes,1);
+  assert.equal(archives,1);
+  await assert.rejects(fillMissingClose({send,load:async()=>fixture,loadDated:async()=>[]}),/Incomplete/);
+  assert.equal(writes,1);
 });
 test('one failed source does not prevent other imports; completion runs once', async () => {
   const sent=[];
