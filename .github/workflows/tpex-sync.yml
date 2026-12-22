@@ -4,7 +4,7 @@ on:
   schedule:
     # 18:20 Asia/Taipei, after the Worker’s TWSE-only 18:00 update.
     - cron: "20 10 * * 1,2,3,4,5"
-    # Check the OTC close before the AI job and again if the import was late.
+    # Check the OTC close before the AI job and retry the two datasets independently.
     - cron: "17 8,9,11,13,15 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -12,6 +12,10 @@ on:
         description: Only fill missing OTC close data for the current Taiwan date
         type: boolean
         default: false
+      institutional_date:
+        description: Only fill missing OTC institutional flow for this date (YYYY-MM-DD)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -30,8 +34,17 @@ jobs:
         with:
           node-version: "24"
       - name: Fetch TPEx official data and import changed rows
+        if: inputs.institutional_date == ''
         env:
           WORKER_BASE_URL: https://claw.terry878.org
           TPEX_SYNC_TOKEN: ${{ secrets.TPEX_SYNC_TOKEN }}
           TPEX_CLOSE_ONLY: ${{ github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.close_only }}
+        run: node scripts/sync-tpex-to-cloudflare.mjs
+      - name: Fill missing TPEx institutional flow independently
+        if: ${{ !cancelled() && (github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.institutional_date != '') }}
+        env:
+          WORKER_BASE_URL: https://claw.terry878.org
+          TPEX_SYNC_TOKEN: ${{ secrets.TPEX_SYNC_TOKEN }}
+          TPEX_INSTITUTIONAL_ONLY: 'true'
+          TPEX_INSTITUTIONAL_DATE: ${{ inputs.institutional_date }}
         run: node scripts/sync-tpex-to-cloudflare.mjs

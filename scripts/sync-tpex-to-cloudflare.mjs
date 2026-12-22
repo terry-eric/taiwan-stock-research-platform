@@ -154,6 +154,54 @@ function latestDate(rows) {
   return rows.reduce((latest, row) => !latest || row.trade_date > latest ? row.trade_date : latest, null);
 }
 
+async function institutionalDates() {
+  const url = new URL('/api/classifications/quality', WORKER_BASE_URL);
+  url.searchParams.set('sync_check', String(Date.now()));
+  const response = await fetch(url, {
+    headers: { 'cache-control': 'no-cache' },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new Error('Institutional coverage check failed: HTTP ' + response.status);
+  const status = (await response.json()).data?.source_status;
+  const dateFor = market => status?.find(row =>
+    row.data_type === 'institutional_flow' && row.market_scope === market
+  )?.latest_data_date;
+  return {twse: dateFor('上市'), tpex: dateFor('上櫃')};
+}
+
+export async function fillMissingInstitutional({
+  targetDate, readDates = institutionalDates, load = officialJson, send = post,
+} = {}) {
+  const {twse, tpex} = await readDates();
+  const day = targetDate || twse;
+  const isDate = date => /^\d{4}-\d{2}-\d{2}$/.test(date);
+  if (!isDate(day) || !isDate(twse) || (tpex != null && !isDate(tpex)) || day !== twse) {
+    throw new Error('Cannot confirm the listed-market institutional date for this import');
+  }
+  if (tpex >= day) return {status:'already_ready', day};
+
+  const sourceRows = await load(SOURCES.institutional);
+  const dates = new Set(sourceRows.map(row => rocDateToIso(value(row, ['Date', '日期']))));
+  if (dates.size !== 1 || dates.has(null)) throw new Error('TPEx institutional report has invalid or mixed dates');
+  if (!dates.has(day)) return {status:'official_date_pending', day, official_day:[...dates][0]};
+
+  const rows = sourceRows.map(normalizeInstitutional).filter(Boolean);
+  if (!rows.length || rows.length > 2500 || new Set(rows.map(row => row.stock_code)).size !== rows.length ||
+      rows.some(row => ![row.foreign_investor_net_buy, row.investment_trust_net_buy, row.dealer_net_buy,
+        row.total_institutional_net_buy].every(Number.isFinite))) {
+    throw new Error('Invalid TPEx institutional report rows for ' + day);
+  }
+
+  const result = await send('/api/tpex-sync/institutional-flow', {rows, latest_data_date:day});
+  if (result.latest_data_date !== day || result.received !== rows.length || !(result.changed + result.unchanged > 0)) {
+    throw new Error('TPEx institutional import not confirmed for ' + day);
+  }
+  const after = await readDates();
+  if (after.twse !== day || after.tpex !== day) throw new Error('TPEx institutional date not confirmed after import');
+  if (result.changed > 0) await send('/api/tpex-sync/complete', {});
+  return {status:'imported', day, received:result.received, changed:result.changed, skipped:result.skipped};
+}
+
 export async function runSync({load = officialJson, send = post, log = console.log, retryCompletion = false} = {}) {
   const jobs = [
     ['dailyPrice','daily-price',normalizeOtcPrice], ['emergingPrice','daily-price',normalizeEmergingPrice],
@@ -245,7 +293,11 @@ export async function fillMissingClose({load = officialJson, loadDated = datedOt
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (!TPEX_SYNC_TOKEN) throw new Error('TPEX_SYNC_TOKEN is required');
-  if (process.env.TPEX_CLOSE_ONLY === 'true') {
+  if (process.env.TPEX_INSTITUTIONAL_ONLY === 'true') {
+    const result = await fillMissingInstitutional({targetDate:process.env.TPEX_INSTITUTIONAL_DATE});
+    console.log(JSON.stringify(result));
+    if (process.env.TPEX_INSTITUTIONAL_DATE && result.status === 'official_date_pending') process.exitCode = 1;
+  } else if (process.env.TPEX_CLOSE_ONLY === 'true') {
     const close = await fillMissingClose();
     console.log(JSON.stringify(close));
     await auditAfterClose(close);

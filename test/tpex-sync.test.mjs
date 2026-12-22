@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { datedOtcClose, fillMissingClose, officialJson, runSync } from '../scripts/sync-tpex-to-cloudflare.mjs';
+import { datedOtcClose, fillMissingClose, fillMissingInstitutional, officialJson, runSync } from '../scripts/sync-tpex-to-cloudflare.mjs';
 import { isSupportedSecurityCode, securityCodeFromInput } from '../src/security-codes.js';
 
 test('security codes preserve ETF codes without truncating invalid tokens', () => {
@@ -29,6 +29,41 @@ test('retry includes a terminated response body and is bounded', async () => {
 
 const fixture = [{Date:'1150907', SecuritiesCompanyCode:'00679B',CompanyName:'ETF',Close:'30',LatestPrice:'30'}];
 const stockFixture = [{...fixture[0],SecuritiesCompanyCode:'4174'}];
+
+test('institutional catch-up imports the listed-market date and reads it back', async () => {
+  const day = '2026-09-07';
+  const before = {twse:day, tpex:'2026-09-04'};
+  const after = {twse:day, tpex:day};
+  const report = [{...stockFixture[0],
+    'ForeignInvestorsInclude MainlandAreaInvestors-Difference':'1,200',
+    'SecuritiesInvestmentTrustCompanies-Difference':'-200',
+    'Dealers-Difference':'0',
+    TotalDifference:'1,000',
+  }];
+  const calls = [];
+  const load = async () => report;
+  const send = async (path, payload) => {
+    calls.push(path);
+    if (path.endsWith('/complete')) return {};
+    assert.equal(payload.latest_data_date,day);
+    assert.equal(payload.rows[0].foreign_investor_net_buy,1.2);
+    assert.equal(payload.rows[0].investment_trust_net_buy,-0.2);
+    return {received:1, changed:1, unchanged:0, skipped:0, latest_data_date:day};
+  };
+  const dates = [before, after];
+  assert.equal((await fillMissingInstitutional({readDates:async()=>dates.shift(),load,send})).status,'imported');
+  assert.deepEqual(calls,['/api/tpex-sync/institutional-flow','/api/tpex-sync/complete']);
+  const readDates = async () => before;
+  const alreadyReady = await fillMissingInstitutional({readDates:async()=>after,load:assert.fail,send:assert.fail});
+  assert.equal(alreadyReady.status,'already_ready');
+  const stale = {...report[0], Date:'1150904'};
+  const pending = await fillMissingInstitutional({readDates,load:async()=>[stale],send:assert.fail});
+  assert.equal(pending.status,'official_date_pending');
+  await assert.rejects(fillMissingInstitutional({readDates,load:async()=>[...report,stale],send:assert.fail}),/mixed dates/);
+  await assert.rejects(fillMissingInstitutional({readDates,load:async()=>stockFixture,send:assert.fail}),/invalid.*rows/i);
+  await assert.rejects(fillMissingInstitutional({readDates,load,send:async()=>{throw new Error('lost response');}}),/lost response/);
+});
+
 test('close catch-up checks settlement first and requires confirmed same-day data', async () => {
   const before = {day:'2026-09-07', otc_ready:false, expected_stocks:1};
   const calls = [];
