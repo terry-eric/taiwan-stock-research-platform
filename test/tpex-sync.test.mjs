@@ -65,20 +65,35 @@ test('institutional catch-up imports the listed-market date and reads it back', 
 });
 
 test('close catch-up checks settlement first and requires confirmed same-day data', async () => {
-  const before = {day:'2026-09-07', otc_ready:false, expected_stocks:1};
+  const day = '2026-09-07';
+  const close = date => ({status:'success', latest_data_date:date, expected_stocks:1, covered_stocks:1});
+  const before = {listed:close(day), otc:close('2026-09-04')};
+  const after = {listed:close(day), otc:close(day)};
+  // The scheduled run started after midnight in Taipei.
+  const now = new Date('2026-09-07T17:56:00Z');
   const calls = [];
-  const send = async path => {
+  const send = async (path, payload) => {
     calls.push(path);
-    return {...before, otc_ready:calls.length === 3};
+    assert.equal(payload.latest_data_date,day);
+    return {latest_data_date:day, received:1, changed:1, unchanged:0, skipped:0};
   };
-  assert.equal((await fillMissingClose({send, load:async()=>stockFixture,loadDated:assert.fail})).status,'imported');
-  assert.deepEqual(calls,['/api/tpex-sync/close-status','/api/tpex-sync/daily-price','/api/tpex-sync/close-status']);
-  const ready = await fillMissingClose({send:async()=>({...before,otc_ready:true}),load:assert.fail,loadDated:assert.fail});
+  const load = async () => stockFixture;
+  const readCoverage = async () => calls.length ? after : before;
+  assert.equal((await fillMissingClose({now, readCoverage, send, load, loadDated:assert.fail})).status,'imported');
+  assert.deepEqual(calls,['/api/tpex-sync/daily-price']);
+  const ready = await fillMissingClose({targetDate:day, now, readCoverage:async()=>after, send:assert.fail,load:assert.fail});
   assert.equal(ready.status,'already_ready');
-  const stale = await fillMissingClose({send:async path=>{assert.match(path,/close-status$/);return before}, load:async()=>[{...fixture[0],Date:'1150904'}],loadDated:async()=>[]});
+  const stale = await fillMissingClose({now, readCoverage:async()=>before, send:assert.fail,
+    load:async()=>[{...fixture[0],Date:'1150904'}],loadDated:async()=>[]});
   assert.equal(stale.status,'official_date_pending');
-  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>[...fixture,...fixture],loadDated:async()=>[]}),/Incomplete/);
-  await assert.rejects(fillMissingClose({send:async()=>before, load:async()=>stockFixture}),/not confirmed/);
+  await assert.rejects(fillMissingClose({now, readCoverage:async()=>before, send:assert.fail,
+    load:async()=>[...fixture,...fixture],loadDated:async()=>[]}),/Incomplete/);
+  await assert.rejects(fillMissingClose({now, readCoverage:async()=>before, send, load}),/not confirmed/);
+  await assert.rejects(fillMissingClose({targetDate:'2026-09-06', now, readCoverage:async()=>before, send:assert.fail}),
+    /latest verified TWSE/);
+  const early = await fillMissingClose({now:new Date('2026-09-08T08:17:00Z'), readCoverage:async()=>after,
+    send:assert.fail,load,loadDated:async date=>{assert.equal(date,'2026-09-08');return [];}});
+  assert.deepEqual(early,{status:'official_date_pending',day:'2026-09-08'});
 });
 
 test('dated backup verifies both dates, maps official columns and rejects incompatible reports', async () => {
@@ -100,21 +115,21 @@ test('dated backup verifies both dates, maps official columns and rejects incomp
 });
 
 test('use the archive only before posting; never repeat an ambiguous import', async () => {
-  const status = {day:'2026-09-07',otc_ready:false,expected_stocks:1};
+  const now = new Date('2026-09-07T11:17:00Z');
+  const readCoverage = async () => ({otc:{latest_data_date:'2026-09-04', expected_stocks:1}});
   let writes = 0, archives = 0;
   const loadDated = async day => {
     archives++;
     return [{stock_code:'4174',trade_date:day,close_price:30}];
   };
-  const send = async path => {
-    if (path.endsWith('close-status')) return status;
+  const send = async () => {
     writes++;
     throw new Error('lost response');
   };
-  await assert.rejects(fillMissingClose({send, load:async()=>{throw new Error('offline')},loadDated,log:()=>{}}),/lost response/);
+  await assert.rejects(fillMissingClose({now,readCoverage,send,load:async()=>{throw new Error('offline')},loadDated,log:()=>{}}),/lost response/);
   assert.equal(writes,1);
   assert.equal(archives,1);
-  await assert.rejects(fillMissingClose({send,load:async()=>fixture,loadDated:async()=>[]}),/Incomplete/);
+  await assert.rejects(fillMissingClose({now,readCoverage,send,load:async()=>fixture,loadDated:async()=>[]}),/Incomplete/);
   assert.equal(writes,1);
 });
 test('one failed source does not prevent other imports; completion runs once', async () => {

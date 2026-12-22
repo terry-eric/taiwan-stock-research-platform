@@ -154,19 +154,25 @@ function latestDate(rows) {
   return rows.reduce((latest, row) => !latest || row.trade_date > latest ? row.trade_date : latest, null);
 }
 
-async function institutionalDates() {
+async function sourceCoverage(dataType) {
   const url = new URL('/api/classifications/quality', WORKER_BASE_URL);
   url.searchParams.set('sync_check', String(Date.now()));
   const response = await fetch(url, {
     headers: { 'cache-control': 'no-cache' },
     signal: AbortSignal.timeout(20000),
   });
-  if (!response.ok) throw new Error('Institutional coverage check failed: HTTP ' + response.status);
+  if (!response.ok) throw new Error('Source coverage check failed: HTTP ' + response.status);
   const status = (await response.json()).data?.source_status;
-  const dateFor = market => status?.find(row =>
-    row.data_type === 'institutional_flow' && row.market_scope === market
-  )?.latest_data_date;
-  return {twse: dateFor('上市'), tpex: dateFor('上櫃')};
+  if (!Array.isArray(status)) throw new Error('Source coverage response is invalid');
+  const marketCoverage = market => status.find(row =>
+    row.data_type === dataType && row.market_scope === market
+  );
+  return {listed: marketCoverage('上市'), otc: marketCoverage('上櫃')};
+}
+
+async function institutionalDates() {
+  const {listed, otc} = await sourceCoverage('institutional_flow');
+  return {twse: listed?.latest_data_date, tpex: otc?.latest_data_date};
 }
 
 export async function fillMissingInstitutional({
@@ -258,37 +264,56 @@ export async function datedOtcClose(day, load = officialJson) {
 }
 
 function completeClose(rows, day, expected) {
-  return rows.length > 0 && rows.every(r => r.trade_date === day) &&
+  return rows.length > 0 && rows.length <= 2500 && rows.every(r => r.trade_date === day) &&
     new Set(rows.map(r => r.stock_code)).size === rows.length &&
     rows.filter(r => /^[1-9]\d{3}$/.test(r.stock_code) && r.close_price > 0).length >= 0.8 * expected;
 }
 
-export async function fillMissingClose({load = officialJson, loadDated = datedOtcClose, send = post, log = console.log} = {}) {
-  const statusPath = '/api/tpex-sync/close-status';
-  const before = await send(statusPath, {});
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(before.day) || typeof before.otc_ready !== 'boolean') {
-    throw new Error('Invalid OTC close status');
+function closeReady(coverage, day) {
+  return coverage?.status === 'success' && coverage.latest_data_date === day &&
+    coverage.expected_stocks > 0 && coverage.covered_stocks >= 0.8 * coverage.expected_stocks;
+}
+
+export async function fillMissingClose({
+  targetDate, now = new Date(), readCoverage = () => sourceCoverage('daily_price'),
+  load = officialJson, loadDated = datedOtcClose, send = post, log = console.log,
+} = {}) {
+  const {listed, otc} = await readCoverage();
+  const taipeiDay = new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Taipei'}).format(now);
+  const listedDay = listed?.latest_data_date;
+  const listedReady = /^\d{4}-\d{2}-\d{2}$/.test(listedDay) && listedDay <= taipeiDay && closeReady(listed, listedDay);
+  if (targetDate && (!listedReady || targetDate !== listedDay)) {
+    throw new Error('Requested OTC close date must match the latest verified TWSE close date');
   }
-  if (before.otc_ready) return {status:'already_ready', day:before.day};
-  if (!(before.expected_stocks > 0)) throw new Error('Invalid expected OTC stock count');
+  if (!otc || !(otc.expected_stocks > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(otc.latest_data_date)) {
+    throw new Error('Invalid OTC close coverage');
+  }
+  const missingListedDay = listedReady && otc.latest_data_date <= listedDay && !closeReady(otc, listedDay);
+  const day = targetDate || (missingListedDay ? listedDay : taipeiDay);
+  if (otc.latest_data_date > day) throw new Error('OTC coverage is already newer than ' + day);
+  if (closeReady(otc, day)) return {status:'already_ready', day};
+
   let rows;
   try {
     rows = (await load(SOURCES.dailyPrice)).map(normalizeOtcPrice).filter(Boolean);
   } catch {
     log('TPEx OpenAPI unavailable; checking dated report');
   }
-  if (!rows || !completeClose(rows, before.day, before.expected_stocks)) {
-    const hadCurrentRows = rows?.some(r => r.trade_date === before.day);
-    rows = await loadDated(before.day);
-    if (!rows.length && !hadCurrentRows) return {status:'official_date_pending',day:before.day};
+  if (!rows || !completeClose(rows, day, otc.expected_stocks)) {
+    const hadTargetRows = rows?.some(r => r.trade_date === day);
+    rows = await loadDated(day);
+    if (!rows.length && !hadTargetRows) return {status:'official_date_pending',day};
   }
-  if (!completeClose(rows, before.day, before.expected_stocks)) {
-    throw new Error('Incomplete OTC close snapshot for ' + before.day);
+  if (!completeClose(rows, day, otc.expected_stocks)) {
+    throw new Error('Incomplete OTC close snapshot for ' + day);
   }
-  await send('/api/tpex-sync/daily-price', {rows, latest_data_date:before.day});
-  const after = await send(statusPath, {});
-  if (after.day !== before.day || !after.otc_ready) throw new Error('OTC close import not confirmed');
-  return {status:'imported', day:before.day, rows:rows.length};
+  const result = await send('/api/tpex-sync/daily-price', {rows, latest_data_date:day});
+  if (result.latest_data_date !== day || result.received !== rows.length || !(result.changed + result.unchanged > 0)) {
+    throw new Error('OTC close import was not acknowledged for ' + day);
+  }
+  const after = await readCoverage();
+  if (!closeReady(after.otc, day)) throw new Error('OTC close import not confirmed');
+  return {status:'imported', day, rows:rows.length, changed:result.changed, skipped:result.skipped};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -298,8 +323,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(JSON.stringify(result));
     if (process.env.TPEX_INSTITUTIONAL_DATE && result.status === 'official_date_pending') process.exitCode = 1;
   } else if (process.env.TPEX_CLOSE_ONLY === 'true') {
-    const close = await fillMissingClose();
+    const targetDate = process.env.TPEX_CLOSE_DATE;
+    const close = await fillMissingClose({targetDate});
     console.log(JSON.stringify(close));
-    await auditAfterClose(close);
+    if (targetDate) {
+      if (close.status === 'official_date_pending') process.exitCode = 1;
+    } else await auditAfterClose(close);
   } else await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
 }

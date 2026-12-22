@@ -9,9 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       close_only:
-        description: Only fill missing OTC close data for the current Taiwan date
+        description: Only fill missing OTC close data
         type: boolean
         default: false
+      close_date:
+        description: Only fill missing OTC close data for the latest verified TWSE close date (YYYY-MM-DD)
+        type: string
+        required: false
       institutional_date:
         description: Only fill missing OTC institutional flow for this date (YYYY-MM-DD)
         type: string
@@ -29,6 +33,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
+      - name: Check manual mode
+        if: inputs.close_date != '' && inputs.institutional_date != ''
+        run: exit 1
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
@@ -38,10 +45,11 @@ jobs:
         env:
           WORKER_BASE_URL: https://claw.terry878.org
           TPEX_SYNC_TOKEN: ${{ secrets.TPEX_SYNC_TOKEN }}
-          TPEX_CLOSE_ONLY: ${{ github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.close_only }}
+          TPEX_CLOSE_ONLY: ${{ github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.close_only || inputs.close_date != '' }}
+          TPEX_CLOSE_DATE: ${{ inputs.close_date }}
         run: node scripts/sync-tpex-to-cloudflare.mjs
       - name: Fill missing TPEx institutional flow independently
-        if: ${{ !cancelled() && (github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.institutional_date != '') }}
+        if: ${{ !cancelled() && inputs.close_date == '' && (github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.institutional_date != '') }}
         env:
           WORKER_BASE_URL: https://claw.terry878.org
           TPEX_SYNC_TOKEN: ${{ secrets.TPEX_SYNC_TOKEN }}
