@@ -1320,3 +1320,45 @@ test("TPEx OpenAPI quote and three-institution rows keep market, date, and signe
   assert.equal(flow.dealer_net_buy, 0.05);
   assert.equal(flow.total_institutional_net_buy, -0.85);
 });
+
+test("TWSE-only scheduled valuation does not touch TPEx; separate import preserves market coverage", async () => {
+  const DB = new D1TestDatabase();
+  DB.exec("insert into stocks(stock_code,stock_name,market_type,instrument_type,source,last_updated_at) values ('4174','測試公司','上櫃','stock','test','2026-06-25T00:00:00Z')");
+  const env={DB,ADMIN_SYNC_TOKEN:"test-secret",TPEX_SYNC_TOKEN:"tpex-test-secret"};
+  const originalFetch=globalThis.fetch;
+  const calls=[];
+  globalThis.fetch=async(input)=>{
+    const url=String(input); calls.push(url);
+    if(url.includes("BWIBBU_ALL")) return Response.json([{Code:"2330",Name:"台積電",Date:"1151228",PEratio:"20",DividendYield:"2",PBratio:"3"}]);
+    if(url.includes("tpex_mainboard_peratio_analysis")) return Response.json([{SecuritiesCompanyCode:"4174",CompanyName:"測試公司",Date:"1151228",PriceEarningRatio:"10",YieldRatio:"3",PriceBookRatio:"1.5"}]);
+    throw new Error("Unexpected source "+url);
+  };
+  const run=async(skip_tpex)=>worker.fetch(request("/api/admin/crawler/run",{
+    method:"POST",headers:{authorization:"Bearer test-secret","content-type":"application/json"},
+    body:JSON.stringify({tasks:["stock-valuation"],wait:true,skip_tpex})
+  }),env,{});
+  try {
+    const scheduled=await run(true);
+    assert.equal(scheduled.status,200);
+    assert.equal((await scheduled.json()).data.summary.stock_valuation.received,1);
+    assert.equal(calls.length,1);
+    assert.match(calls[0],/BWIBBU_ALL/);
+    const repeat=await run(true);
+    assert.equal((await repeat.json()).data.summary.stock_valuation.changed,0);
+    const listed=DB.database.prepare("select covered_stocks,record_count,market_scope from data_quality_status where data_type='stock_valuation' and market_scope='上市'").get();
+    assert.deepEqual({...listed},{covered_stocks:1,record_count:1,market_scope:"上市"});
+    const external=await worker.fetch(request("/api/tpex-sync/stock-valuation",{
+      method:"POST",headers:{authorization:"Bearer tpex-test-secret","content-type":"application/json"},
+      body:JSON.stringify({rows:[{stock_code:"4174",trade_date:"2026-12-28",pe_ratio:10,pb_ratio:1.5,dividend_yield:3,source_url:"fixture"}]})
+    }),env,{});
+    assert.equal(external.status,200);
+    const otc=DB.database.prepare("select covered_stocks,record_count,market_scope from data_quality_status where data_type='stock_valuation' and market_scope='上櫃'").get();
+    assert.deepEqual({...otc},{covered_stocks:1,record_count:1,market_scope:"上櫃"});
+    calls.length=0;
+    const manual=await run(false);
+    assert.equal(manual.status,200);
+    assert.equal((await manual.json()).data.summary.stock_valuation.received,2);
+    assert.equal(calls.length,2);
+    assert.ok(calls.some(url=>url.includes("tpex_mainboard_peratio_analysis")));
+  } finally {globalThis.fetch=originalFetch;}
+});
