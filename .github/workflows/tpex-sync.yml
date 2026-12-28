@@ -41,6 +41,7 @@ jobs:
         with:
           node-version: "24"
       - name: Fetch TPEx official data and import changed rows
+        id: close_sync
         if: inputs.institutional_date == ''
         env:
           WORKER_BASE_URL: https://claw.terry878.org
@@ -54,5 +55,6 @@ jobs:
           WORKER_BASE_URL: https://claw.terry878.org
           TPEX_SYNC_TOKEN: ${{ secrets.TPEX_SYNC_TOKEN }}
           TPEX_INSTITUTIONAL_ONLY: 'true'
+          TPEX_CLOSE_CHANGED: ${{ steps.close_sync.outputs.close_changed }}
           TPEX_INSTITUTIONAL_DATE: ${{ inputs.institutional_date }}
         run: node scripts/sync-tpex-to-cloudflare.mjs
