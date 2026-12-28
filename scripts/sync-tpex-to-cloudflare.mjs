@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { appendFileSync } from 'node:fs';
 import { auditAfterClose } from './check-published-picks.mjs';
 import { isSupportedSecurityCode } from '../src/security-codes.js';
 const WORKER_BASE_URL = String(process.env.WORKER_BASE_URL || "https://claw.terry878.org").replace(/\/$/, "");
@@ -177,6 +178,7 @@ async function institutionalDates() {
 
 export async function fillMissingInstitutional({
   targetDate, readDates = institutionalDates, load = officialJson, send = post,
+  closeChanged = false, retryCompletion = false,
 } = {}) {
   const {twse, tpex} = await readDates();
   const day = targetDate || twse;
@@ -184,7 +186,11 @@ export async function fillMissingInstitutional({
   if (!isDate(day) || !isDate(twse) || (tpex != null && !isDate(tpex)) || day !== twse) {
     throw new Error('Cannot confirm the listed-market institutional date for this import');
   }
-  if (tpex >= day) return {status:'already_ready', day};
+  if (tpex >= day) {
+    // The previous step may have imported a missing close while flow was already ready.
+    if (tpex === day && (closeChanged || retryCompletion)) await send('/api/tpex-sync/complete', {});
+    return {status:'already_ready', day};
+  }
 
   const sourceRows = await load(SOURCES.institutional);
   const dates = new Set(sourceRows.map(row => rocDateToIso(value(row, ['Date', '日期']))));
@@ -204,7 +210,7 @@ export async function fillMissingInstitutional({
   }
   const after = await readDates();
   if (after.twse !== day || after.tpex !== day) throw new Error('TPEx institutional date not confirmed after import');
-  if (result.changed > 0) await send('/api/tpex-sync/complete', {});
+  if (result.changed > 0 || closeChanged || retryCompletion) await send('/api/tpex-sync/complete', {});
   return {status:'imported', day, received:result.received, changed:result.changed, skipped:result.skipped};
 }
 
@@ -215,8 +221,12 @@ export async function runSync({load = officialJson, send = post, log = console.l
   ];
   const results = {}, errors = [];
   let changed = false, uncertainWrite = false;
+  let scoreInputChanged = false, uncertainScoreWrite = false;
   // Run sources independently. One unavailable report must not discard others.
   for (const [name, endpoint, normalize] of jobs) {
+    // Formula v1 uses common-stock close/turnover and institutional flow,
+    // not valuation or the separate emerging-stock instrument class.
+    const affectsScores = name === 'dailyPrice' || name === 'institutional';
     let posting = false;
     try {
       const sourceRows = await load(SOURCES[name]);
@@ -225,18 +235,22 @@ export async function runSync({load = officialJson, send = post, log = console.l
       posting = true;
       const result = await send('/api/tpex-sync/' + endpoint, {rows,latest_data_date:latestDate(rows)});
       results[name] = result;
-      changed ||= Number(result.changed || 0) > 0;
+      const sourceChanged = Number(result.changed || 0) > 0;
+      changed ||= sourceChanged;
+      scoreInputChanged ||= affectsScores && sourceChanged;
       log(JSON.stringify({event:'tpex_import',source:name,source_rows:sourceRows.length,accepted_rows:rows.length,result}));
     } catch(error) {
       // Never blindly repeat a POST: a disconnected response may have committed.
-      // Recompute once when uncertain, rather than silently leaving stale scores.
+      // Only an uncertain write of a formula input requires recomputing scores.
       uncertainWrite ||= posting;
+      uncertainScoreWrite ||= posting && affectsScores;
       errors.push(name);
       log(JSON.stringify({event:'tpex_job_failed',source:name,phase:posting?'import':'download',reason:error.name,http_status:error.httpStatus,cf_ray:error.rayId}));
     }
   }
-  if (changed || uncertainWrite || (retryCompletion && !errors.length)) results.scores = await send('/api/tpex-sync/complete', {});
-  log(JSON.stringify({event:'tpex_external_sync',changed,uncertainWrite,errors,results}));
+  const recompute = scoreInputChanged || uncertainScoreWrite || (retryCompletion && !errors.length);
+  if (recompute) results.scores = await send('/api/tpex-sync/complete', {});
+  log(JSON.stringify({event:'tpex_external_sync',changed,uncertainWrite,scoreInputChanged,uncertainScoreWrite,score_recomputed:recompute,errors,results}));
   if (errors.length) throw new Error('Failed sources: ' + errors.join(', '));
   return {changed,results};
 }
@@ -319,15 +333,23 @@ export async function fillMissingClose({
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (!TPEX_SYNC_TOKEN) throw new Error('TPEX_SYNC_TOKEN is required');
   if (process.env.TPEX_INSTITUTIONAL_ONLY === 'true') {
-    const result = await fillMissingInstitutional({targetDate:process.env.TPEX_INSTITUTIONAL_DATE});
+    const result = await fillMissingInstitutional({
+      targetDate:process.env.TPEX_INSTITUTIONAL_DATE,
+      closeChanged:process.env.TPEX_CLOSE_CHANGED === 'true',
+      retryCompletion:Number(process.env.GITHUB_RUN_ATTEMPT) > 1,
+    });
     console.log(JSON.stringify(result));
     if (process.env.TPEX_INSTITUTIONAL_DATE && result.status === 'official_date_pending') process.exitCode = 1;
   } else if (process.env.TPEX_CLOSE_ONLY === 'true') {
     const targetDate = process.env.TPEX_CLOSE_DATE;
     const close = await fillMissingClose({targetDate});
     console.log(JSON.stringify(close));
+    const closeChanged = close.status === 'imported' && Number(close.changed || 0) > 0;
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `close_changed=${closeChanged}\n`);
     if (targetDate) {
       if (close.status === 'official_date_pending') process.exitCode = 1;
+      // The explicit close-date workflow has no independent institutional step.
+      else if (closeChanged || Number(process.env.GITHUB_RUN_ATTEMPT) > 1) await post('/api/tpex-sync/complete', {});
     } else await auditAfterClose(close);
   } else await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
 }
