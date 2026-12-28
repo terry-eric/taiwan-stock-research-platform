@@ -2266,7 +2266,7 @@ function normalizeTpexOpenApiValuation(row) {
   };
 }
 
-async function fetchOfficialValuationRows(db, env = {}) {
+async function fetchOfficialValuationRows(db, env = {}, payload = {}) {
   const rows = [];
   const errors = [];
   try {
@@ -2277,13 +2277,16 @@ async function fetchOfficialValuationRows(db, env = {}) {
   } catch (error) {
     errors.push({ market_type: "上市", error: String(error?.message || error) });
   }
-  try {
-    const tpexRows = (await fetchOfficialJsonWithFallback(SOURCE_TPEX_OTC_DAILY_VALUATION, env))
-      .map(normalizeTpexOpenApiValuation)
-      .filter((row) => row && row.trade_date);
-    rows.push(...tpexRows);
-  } catch (error) {
-    errors.push({ market_type: "上櫃", error: String(error?.message || error) });
+  // The scheduled worker delegates TPEx to GitHub Actions, including valuation.
+  if (payload.skip_tpex !== true) {
+    try {
+      const tpexRows = (await fetchOfficialJsonWithFallback(SOURCE_TPEX_OTC_DAILY_VALUATION, env))
+        .map(normalizeTpexOpenApiValuation)
+        .filter((row) => row && row.trade_date);
+      rows.push(...tpexRows);
+    } catch (error) {
+      errors.push({ market_type: "上櫃", error: String(error?.message || error) });
+    }
   }
   return { rows, errors };
 }
@@ -3924,7 +3927,7 @@ async function recomputeVerifiedThemeScores(db) {
   const latest = await db.prepare("select max(trade_date) as trade_date from daily_prices").first();
   const scoreDate = latest?.trade_date || null;
   if (!scoreDate) return { status: "skipped", reason: "no price data" };
-  const { results } = await db.prepare(`
+  const query = await db.prepare(`
     select
       t.id as theme_id,
       t.theme_name,
@@ -3951,6 +3954,8 @@ async function recomputeVerifiedThemeScores(db) {
     group by t.id, t.theme_name
     having count(distinct s.id) >= 3
   `).bind(PUBLIC_CLASSIFICATION_CONFIDENCE, scoreDate, scoreDate).all();
+  logD1Operation('theme-score-select', [query]);
+  const { results } = query;
   if (!results.length) {
     await updateQualityStatus(db, {
       dataType: "theme_score",
@@ -3988,7 +3993,7 @@ async function recomputeVerifiedThemeScores(db) {
     };
   }).sort((a, b) => b.total_theme_score - a.total_theme_score || b.stock_count - a.stock_count);
   const now = new Date().toISOString();
-  await db.batch(scored.map((row, index) => db.prepare(`
+  const writes = await db.batch(scored.map((row, index) => db.prepare(`
     insert into theme_scores (
       theme_id, score_date, turnover_score, institutional_score, momentum_score,
       fundamental_score, news_score, total_theme_score, rank, status, reason, created_at
@@ -4019,6 +4024,7 @@ async function recomputeVerifiedThemeScores(db) {
     `已驗證題材股票 ${row.stock_count} 檔；分數依成交值、法人、廣度與營收覆蓋計算。`,
     now,
   )));
+  logD1Operation('theme-score-upsert', writes);
   await updateStatus(db, "theme_score", scoreDate, now, "verified-theme-score-v2", "success", `Scored ${scored.length} verified themes.`);
   await updateQualityStatus(db, {
     dataType: "theme_score",
@@ -4039,7 +4045,7 @@ async function recomputeAvailableStockScores(db) {
   const scoreDate = latest?.trade_date || null;
   if (!scoreDate) return { status: "skipped", reason: "no price data" };
   const now = new Date().toISOString();
-  await db.prepare(`
+  const scoreResult = await db.prepare(`
     with
     latest_price as (
       select
@@ -4174,6 +4180,7 @@ async function recomputeAvailableStockScores(db) {
       reason = excluded.reason,
       created_at = excluded.created_at
   `).bind(PUBLIC_CLASSIFICATION_CONFIDENCE, scoreDate, now).run();
+  logD1Operation('stock-score-recompute', [scoreResult]);
   const coverage = await db.prepare(`
     select count(*) as records, count(distinct stock_id) as stocks
     from stock_scores
@@ -6629,12 +6636,29 @@ function rowChunks(rows, size = 75) {
   return result;
 }
 
-async function runChangedBatches(db, statements, size = 75) {
+function logD1Operation(operation, results) {
+  // Log real D1 result metadata, never present missing metrics as zero.
+  const meta = results.map((result) => result?.meta || {});
+  const reads = meta.filter((m) => Number.isFinite(m.rows_read));
+  const writes = meta.filter((m) => Number.isFinite(m.rows_written));
+  if (!reads.length && !writes.length) return;
+  console.log(JSON.stringify({
+    event: 'd1_operation', operation, statements: meta.length,
+    rows_read: reads.length ? reads.reduce((sum, m) => sum + m.rows_read, 0) : null,
+    rows_written: writes.length ? writes.reduce((sum, m) => sum + m.rows_written, 0) : null,
+    read_metrics_present: reads.length, write_metrics_present: writes.length,
+  }));
+}
+
+async function runChangedBatches(db, statements, size = 75, operation = null) {
   let changed = 0;
+  const metrics = [];
   for (const batch of rowChunks(statements, size)) {
     const results = await db.batch(batch);
     changed += results.reduce((total, result) => total + Number(result?.meta?.changes || 0), 0);
+    if (operation) metrics.push(...results.map((result) => ({ meta: result?.meta })));
   }
+  if (operation) logD1Operation(operation, metrics);
   return changed;
 }
 
@@ -6723,7 +6747,7 @@ async function importDailyPriceRowsBulk(db, payload, rows, now) {
     ));
   }
 
-  const changed = await runChangedBatches(db, statements);
+  const changed = await runChangedBatches(db, statements, 75, 'import-daily-price-bulk');
   const unchanged = statements.length - changed;
   await updateStatus(db, "daily_price", payload.latest_data_date || latestDate, now, payload.source || "Official OpenAPI", "success", `Imported daily price rows: changed=${changed}, unchanged=${unchanged}, skipped=${skipped}, batch=${payload.batch || ""}`);
   await updateImportedMarketQuality(db, {
@@ -6848,8 +6872,11 @@ async function importDailyPriceRows(db, payload) {
   return { inserted, updated, changed: inserted + updated, unchanged, received: rows.length, latest_data_date: latestDate };
 }
 
-async function importStockValuationRows(db, rows, errors = []) {
+async function importStockValuationRows(db, rows, errors = [], marketScope = 'all') {
   const now = new Date().toISOString();
+  const qualitySource = marketScope === '上市' ? 'TWSE official valuation'
+    : marketScope === '上櫃' ? 'TPEx official valuation' : 'TWSE/TPEx official valuation';
+  const coveredByDate = new Map();
   const stockMap = await stockIdMapForRows(db, rows);
   const statements = [];
   let skipped = 0;
@@ -6863,6 +6890,8 @@ async function importStockValuationRows(db, rows, errors = []) {
       continue;
     }
     latestDate = latestDate && latestDate > row.trade_date ? latestDate : row.trade_date;
+    if (!coveredByDate.has(row.trade_date)) coveredByDate.set(row.trade_date, new Set());
+    coveredByDate.get(row.trade_date).add(stockId);
     statements.push(db.prepare(`
       insert into stock_valuations (
         stock_id, trade_date, pe_ratio, ttm_eps, dividend_yield, pb_ratio,
@@ -6898,22 +6927,22 @@ async function importStockValuationRows(db, rows, errors = []) {
       now,
     ));
   }
-  const changed = await runChangedBatches(db, statements);
+  const changed = await runChangedBatches(db, statements, 75, 'import-stock-valuation');
   const unchanged = statements.length - changed;
-  const status = errors.length ? "partial" : "success";
-  await updateStatus(db, "stock_valuation", latestDate, now, "TWSE/TPEx official valuation", status, `Imported valuation rows: changed=${changed}; unchanged=${unchanged}; skipped=${skipped}; source_errors=${errors.length}`);
+  const status = errors.length || !statements.length ? "partial" : "success";
+  await updateStatus(db, "stock_valuation", latestDate, now, qualitySource, status, `Imported valuation rows: scope=${marketScope}; changed=${changed}; unchanged=${unchanged}; skipped=${skipped}; source_errors=${errors.length}`);
   await updateQualityStatus(db, {
     dataType: "stock_valuation",
-    marketScope: "all",
-    source: "TWSE/TPEx official valuation",
+    marketScope,
+    source: qualitySource,
     latestDataDate: latestDate,
     status,
-    recordCount: changed,
-    coveredStocks: changed,
-    expectedStocks: await expectedStockCount(db, "all"),
+    recordCount: statements.length,
+    coveredStocks: coveredByDate.get(latestDate)?.size || 0,
+    expectedStocks: await expectedStockCount(db, marketScope),
     note: errors.length ? JSON.stringify(errors).slice(0, 800) : "Official daily P/E, yield, and P/B.",
   });
-  await writeCrawlerLog(db, "import-stock-valuation", "TWSE/TPEx official valuation", "", now, status, 0, changed, errors.length ? JSON.stringify(errors).slice(0, 1800) : null);
+  await writeCrawlerLog(db, "import-stock-valuation", qualitySource, "", now, status, 0, changed, errors.length ? JSON.stringify(errors).slice(0, 1800) : null);
   return { inserted: 0, updated: changed, changed, unchanged, skipped, received: rows.length, latest_data_date: latestDate, errors };
 }
 
@@ -6977,7 +7006,7 @@ async function importInstitutionalFlowRows(db, payload, rowsInput = null) {
     ));
   }
 
-  const changed = await runChangedBatches(db, statements);
+  const changed = await runChangedBatches(db, statements, 75, 'import-institutional-flow');
   const unchanged = statements.length - changed;
   await updateStatus(db, "institutional_flow", payload.latest_data_date || latestDate, now, payload.source || "Official institutional flow", "success", `Imported institutional flow rows: changed=${changed}, unchanged=${unchanged}, skipped=${skipped}, batch=${payload.batch || ""}`);
   await writeCrawlerLog(db, "import-institutional-flow", payload.source || "Official institutional flow", payload.source_url || "", now, "success", 0, changed, null);
@@ -7774,9 +7803,9 @@ async function syncOfficialDividendCalendar(db) {
   });
 }
 
-async function syncOfficialStockValuations(db, env = {}) {
-  const { rows, errors } = await fetchOfficialValuationRows(db, env);
-  return importStockValuationRows(db, rows, errors);
+async function syncOfficialStockValuations(db, env = {}, payload = {}) {
+  const { rows, errors } = await fetchOfficialValuationRows(db, env, payload);
+  return importStockValuationRows(db, rows, errors, payload.skip_tpex === true ? '上市' : 'all');
 }
 
 function themeCandidateKey(value) {
@@ -7944,7 +7973,7 @@ async function syncOfficialMarketData(db, payload = {}, env = {}) {
   try {
     if (tasks.has("stock-basic") || tasks.has("all")) summary.stock_basic = await syncOfficialStockBasic(db, env);
     if (tasks.has("daily-price") || tasks.has("all")) summary.daily_price = await syncOfficialDailyPrice(db, payload, env);
-    if (tasks.has("stock-valuation") || tasks.has("all")) summary.stock_valuation = await syncOfficialStockValuations(db, env);
+    if (tasks.has("stock-valuation") || tasks.has("all")) summary.stock_valuation = await syncOfficialStockValuations(db, env, payload);
     if (tasks.has("monthly-revenue") || tasks.has("all")) summary.monthly_revenue = await syncOfficialMonthlyRevenue(db);
     if (tasks.has("institutional-flow") || tasks.has("all")) summary.institutional_flow = await syncOfficialInstitutionalFlows(db, payload, env);
     if (tasks.has("market-index") || tasks.has("all")) summary.market_index = await syncOfficialMarketIndex(db, { months: payload.index_months || 12 });
@@ -10847,7 +10876,7 @@ export default {
         const received = Array.isArray(payload.rows) ? payload.rows.slice(0, 2500) : [];
         if (!received.length) return json({ error: "TPEx valuation rows are required" }, 400);
         const rows = received.map((row) => ({ ...row, market_type: "上櫃", source: "TPEx OpenAPI external sync" }));
-        const data = await importStockValuationRows(db, rows, []);
+        const data = await importStockValuationRows(db, rows, [], "上櫃");
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "restricted-tpex-sync", is_realtime: false } });
       }
 
