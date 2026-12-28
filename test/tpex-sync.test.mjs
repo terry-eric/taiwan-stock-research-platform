@@ -164,3 +164,68 @@ test('a retried workflow completes unchanged imports exactly once', async () => 
   assert.equal(calls.length, 5);
   assert.equal(calls.at(-1), '/api/tpex-sync/complete');
 });
+
+test('valuation and emerging-only changes import but do not rerank common stocks (#98 replay)', async () => {
+  const calls = [];
+  const report = [{...stockFixture[0], PriceEarningRatio:'12', YieldRatio:'3', PriceBookRatio:'2'}];
+  const result = await runSync({
+    load:async()=>report, log:()=>{},
+    send:async(path, body)=>{
+      calls.push(path);
+      if (path.endsWith('/complete')) assert.fail('non-input changes must not trigger completion');
+      return {changed: path.endsWith('/stock-valuation') || body.rows[0].market_type === '興櫃' ? 1 : 0};
+    },
+  });
+  assert.equal(result.changed,true);
+  assert.equal(calls.length,4);
+  assert.ok(!result.results.scores);
+});
+
+test('one real OTC close or flow change triggers exactly one completion', async () => {
+  for (const changedName of ['dailyPrice','institutional','both']) {
+    const calls = [];
+    await runSync({load:async()=>stockFixture,log:()=>{},send:async(path,body)=>{
+      calls.push(path);
+      if(path.endsWith('/complete'))return {};
+      const isClose=body.rows[0].market_type==='上櫃' && path.endsWith('/daily-price');
+      const isFlow=path.endsWith('/institutional-flow');
+      return {changed: Number((isClose && ['dailyPrice','both'].includes(changedName)) ||
+        (isFlow && ['institutional','both'].includes(changedName)))};
+    }});
+    assert.equal(calls.filter(p=>p.endsWith('/complete')).length,1);
+  }
+});
+
+test('uncertain valuation response does not trigger unrelated score recomputation', async () => {
+  const calls=[];
+  await assert.rejects(runSync({load:async()=>stockFixture,log:()=>{},send:async(path)=>{
+    calls.push(path);
+    if(path.endsWith('/stock-valuation'))throw new Error('lost response');
+    return {changed:0};
+  }}),/valuation/);
+  assert.equal(calls.length,4);
+});
+
+test('close-only handoff completes once when flow already ready, and not for a no-change poll', async () => {
+  const day='2026-09-07';
+  const calls=[];
+  const args={readDates:async()=>({twse:day,tpex:day}),load:assert.fail,send:async path=>{calls.push(path);return {}}};
+  assert.equal((await fillMissingInstitutional(args)).status,'already_ready');
+  assert.deepEqual(calls,[]);
+  assert.equal((await fillMissingInstitutional({...args,closeChanged:true})).status,'already_ready');
+  assert.deepEqual(calls,['/api/tpex-sync/complete']);
+  calls.length=0;
+  await fillMissingInstitutional({...args,retryCompletion:true});
+  assert.deepEqual(calls,['/api/tpex-sync/complete']);
+});
+
+test('close and flow catch-up together complete only once', async () => {
+  const day='2026-09-07';
+  const dates=[{twse:day,tpex:'2026-09-04'},{twse:day,tpex:day}];
+  const report=[{...stockFixture[0],'ForeignInvestorsInclude MainlandAreaInvestors-Difference':'1000',
+    'SecuritiesInvestmentTrustCompanies-Difference':'0','Dealers-Difference':'0',TotalDifference:'1000'}];
+  const calls=[];
+  await fillMissingInstitutional({closeChanged:true,readDates:async()=>dates.shift(),load:async()=>report,
+    send:async(path)=>{calls.push(path);return {latest_data_date:day,received:1,changed:1,unchanged:0,skipped:0}}});
+  assert.deepEqual(calls,['/api/tpex-sync/institutional-flow','/api/tpex-sync/complete']);
+});
