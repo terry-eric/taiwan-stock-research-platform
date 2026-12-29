@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { appendFileSync } from 'node:fs';
+import { automaticSlot } from './taiwan-market-calendar.mjs';
 import { auditAfterClose } from './check-published-picks.mjs';
 import { isSupportedSecurityCode } from '../src/security-codes.js';
 const WORKER_BASE_URL = String(process.env.WORKER_BASE_URL || "https://claw.terry878.org").replace(/\/$/, "");
@@ -331,10 +332,16 @@ export async function fillMissingClose({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const slot = process.env.TPEX_AUTOMATIC === 'true' ? automaticSlot(new Date(),process.env.TPEX_SCHEDULE) : null;
+  if (slot && slot.state !== 'market_open') {
+    console.log(JSON.stringify({event:'tpex_scheduled_skip',...slot}));
+    process.exit(0); // No reads or writes on a closed/unknown nominal market session.
+  }
+  const delayedDay = slot?.delayed ? slot.day : undefined;
   if (!TPEX_SYNC_TOKEN) throw new Error('TPEX_SYNC_TOKEN is required');
   if (process.env.TPEX_INSTITUTIONAL_ONLY === 'true') {
     const result = await fillMissingInstitutional({
-      targetDate:process.env.TPEX_INSTITUTIONAL_DATE,
+      targetDate:process.env.TPEX_INSTITUTIONAL_DATE || delayedDay,
       closeChanged:process.env.TPEX_CLOSE_CHANGED === 'true',
       retryCompletion:Number(process.env.GITHUB_RUN_ATTEMPT) > 1,
     });
@@ -342,7 +349,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (process.env.TPEX_INSTITUTIONAL_DATE && result.status === 'official_date_pending') process.exitCode = 1;
   } else if (process.env.TPEX_CLOSE_ONLY === 'true') {
     const targetDate = process.env.TPEX_CLOSE_DATE;
-    const close = await fillMissingClose({targetDate});
+    const close = await fillMissingClose({targetDate:targetDate || delayedDay});
     console.log(JSON.stringify(close));
     const closeChanged = close.status === 'imported' && Number(close.changed || 0) > 0;
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `close_changed=${closeChanged}\n`);
@@ -350,6 +357,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (close.status === 'official_date_pending') process.exitCode = 1;
       // The explicit close-date workflow has no independent institutional step.
       else if (closeChanged || Number(process.env.GITHUB_RUN_ATTEMPT) > 1) await post('/api/tpex-sync/complete', {});
-    } else await auditAfterClose(close);
+    } else if (!delayedDay) await auditAfterClose(close);
   } else await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
 }

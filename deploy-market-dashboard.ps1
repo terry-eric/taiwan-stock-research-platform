@@ -1,5 +1,9 @@
 $ErrorActionPreference = "Stop"
 
+# The checked-in source predates the complete production Worker (AI and companion modules).
+# Fail before migrations, deployment, or any live D1 operation until source parity is restored.
+throw "Production deployment blocked: reconcile the full deployed Worker source and verify all modules before deploying this checkout."
+
 $env:PATH = "C:\Program Files\nodejs;" + $env:PATH
 $adminToken = [string] $env:ADMIN_SYNC_TOKEN
 if ([string]::IsNullOrWhiteSpace($adminToken)) {
