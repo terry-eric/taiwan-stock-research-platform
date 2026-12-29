@@ -45,6 +45,8 @@ jobs:
         if: inputs.institutional_date == ''
         env:
           WORKER_BASE_URL: https://claw.terry878.org
+          TPEX_AUTOMATIC: ${{ github.event_name == 'schedule' }}
+          TPEX_SCHEDULE: ${{ github.event.schedule }}
           TPEX_SYNC_TOKEN: ${{ secrets.TPEX_SYNC_TOKEN }}
           TPEX_CLOSE_ONLY: ${{ github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.close_only || inputs.close_date != '' }}
           TPEX_CLOSE_DATE: ${{ inputs.close_date }}
@@ -53,6 +55,8 @@ jobs:
         if: ${{ !cancelled() && inputs.close_date == '' && (github.event.schedule == '17 8,9,11,13,15 * * 1-5' || inputs.institutional_date != '') }}
         env:
           WORKER_BASE_URL: https://claw.terry878.org
+          TPEX_AUTOMATIC: ${{ github.event_name == 'schedule' }}
+          TPEX_SCHEDULE: ${{ github.event.schedule }}
           TPEX_SYNC_TOKEN: ${{ secrets.TPEX_SYNC_TOKEN }}
           TPEX_INSTITUTIONAL_ONLY: 'true'
           TPEX_CLOSE_CHANGED: ${{ steps.close_sync.outputs.close_changed }}

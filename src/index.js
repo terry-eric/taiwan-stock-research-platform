@@ -1,3 +1,4 @@
+import { taiwanCalendarDay, taiwanMarketState, firstTaiwanTradingDayOfWeek } from "../scripts/taiwan-market-calendar.mjs";
 import {
   PUBLIC_CLASSIFICATION_CONFIDENCE,
   TAXONOMY_VERSION,
@@ -10992,13 +10993,19 @@ export default {
   async scheduled(event, env, ctx) {
     const scheduledAt = new Date(event.scheduledTime || Date.now());
     const utcHour = scheduledAt.getUTCHours();
-    const utcDay = scheduledAt.getUTCDay();
+    const marketDay = taiwanCalendarDay(scheduledAt);
+    const state = taiwanMarketState(marketDay);
+    if (utcHour !== 0 && state !== "market_open") {
+      console.log(JSON.stringify({event:"scheduled_taiwan_sync_skipped", day:marketDay, reason:state, cron:event.cron}));
+      return;
+    }
+    const firstTradingDay = firstTaiwanTradingDayOfWeek(marketDay);
     const job = utcHour === 0
       ? { slot: "08:00", name: "daily-global-market-sync", tasks: [] }
       : utcHour === 10
         ? { slot: "18:00", name: "daily-price-valuation-institutional-sync", tasks: ["daily-price", "stock-valuation", "institutional-flow"], skipTpex: true, recompute_scores: true }
-        : utcDay === 0
-          ? { slot: "10:00", name: "weekly-official-stock-basic-sync", tasks: ["stock-basic", "market-index", "theme-candidates"], skipTpex: true, indexMonths: 12 }
+        : firstTradingDay
+          ? { slot: "10:00", name: "weekly-official-stock-basic-sync", tasks: ["stock-basic", "monthly-revenue", "market-index", "dividend", "theme-candidates"], skipTpex: true, indexMonths: 12, recompute_scores: true }
           : { slot: "10:00", name: "daily-fundamental-calendar-sync", tasks: ["monthly-revenue", "market-index", "dividend", "theme-candidates"], skipTpex: true, indexMonths: 2, recompute_scores: true };
     ctx.waitUntil(runScheduledUpdate(env, event, job));
   },
