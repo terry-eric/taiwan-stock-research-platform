@@ -1691,6 +1691,210 @@ function responseWithHeaders(response, additions = {}) {
   });
 }
 
+
+// Published aggregate bundle. Each public request reads at most the one indexed
+// row; publication is an explicit admin action or a successful import lifecycle.
+// A new migration alone leaves legacy behavior enabled until a seed is verified.
+const SUMMARY_VERSION="public-summary-r1";
+const summaryReads=new WeakMap();
+const summaryWrites=new WeakMap();
+const summaryMissingTable=e=>/no such table.*public_summary_config/i.test(String(e?.message||e));
+function summaryParse(row) {
+  let data;
+  try { data=JSON.parse(row.payload); } catch { throw new Error("public_summary_snapshot_invalid"); }
+  if(!data || data.version!==SUMMARY_VERSION || !data.dashboard?.trade_date || !data.dashboard?.flow_date || !data.quality?.latest_dates || !data.homeOverview ||
+     !Number.isFinite(Date.parse(row.published_at)) || !row.revision) throw new Error("public_summary_snapshot_invalid");
+  return {data,published_at:row.published_at,revision:row.revision,dirty_since:row.dirty_since||null};
+}
+function summaryStaleKey(origin) {
+  return origin && globalThis.caches?.default ? new Request(new URL("/__published-summary-stale-r1",origin)) : null;
+}
+async function readPublishedPublicSummary(db, origin, ctx) {
+  const key=summaryStaleKey(origin),cache=key&&globalThis.caches.default;
+  let pending=summaryReads.get(db);
+  if(!pending){
+    pending=db.prepare("select c.enabled, s.published_at, s.revision, s.dirty_since, s.payload from public_summary_config c left join public_summary_snapshot s on s.id=c.id where c.id=1").first()
+      .catch(error=>{if(summaryMissingTable(error))return {enabled:0};if(/no such table.*public_summary_snapshot/i.test(String(error?.message||error)))throw new Error("public_summary_snapshot_invalid");throw error;});
+    summaryReads.set(db,pending);
+    pending.finally(()=>{if(summaryReads.get(db)===pending)summaryReads.delete(db);}).catch(()=>{});
+  }
+  let row;
+  try {row=await pending;}
+  catch(error) {
+    // This copy is best-effort and data-center local; no D1 read or recomputation.
+    if(cache && isD1DailyReadLimitError(error)) {
+      try {
+        const old=await cache.match(key);
+        if(old){
+          const saved=await old.json();
+          if(Number(saved.enabled)===1)return {...summaryParse(saved),stale:true};
+        }
+      }catch{}
+    }
+    throw error;
+  }
+  if(!row)throw new Error("public_summary_snapshot_invalid");
+  if(Number(row.enabled)!==1){
+    if(cache?.delete){const del=cache.delete(key).catch(()=>null);if(ctx?.waitUntil)ctx.waitUntil(del);else await del;}
+    return null;
+  }
+  // Parse separately per request: SSR mutates the homeOverview object.
+  const result=summaryParse(row);
+  if(cache){
+    const copy=cache.put(key,new Response(JSON.stringify(row),{headers:{"content-type":"application/json","cache-control":"public,max-age=604800"}})).catch(()=>null);
+    if(ctx?.waitUntil)ctx.waitUntil(copy);else await copy;
+  }
+  return result;
+}
+function summaryMeta(s, additions={}) {
+  return {updated_at:s?.published_at||new Date().toISOString(),source:"cloudflare-d1",is_realtime:false,
+    ...(s?{summary_snapshot:true,snapshot_revision:s.revision,snapshot_pending:Boolean(s.dirty_since),snapshot_stale:Boolean(s.stale),snapshot_published_at:s.published_at}:{}),
+    ...additions};
+}
+function summaryHeaders(s) {
+  return s?{"x-summary-snapshot-at":s.published_at,"x-summary-revision":s.revision,
+    "x-summary-pending":s.dirty_since?"1":"0","x-summary-stale":s.stale?"1":"0"}:{};
+}
+async function summaryControl(db) {
+  try{return await db.prepare("select c.enabled,c.mutation_generation,c.seed_state,c.seed_requested_at,s.published_at,s.revision,s.dirty_since from public_summary_config c left join public_summary_snapshot s on s.id=c.id where c.id=1").first();}
+  catch(error){if(summaryMissingTable(error))return null;throw error;}
+}
+async function summarySourceVersion(db) {
+  // Small status tables, not price/revenue/flow history. Detect writes during build.
+  const [quality,status]=await Promise.all([
+    db.prepare("select count(*) n,max(updated_at) latest from data_quality_status").first(),
+    db.prepare("select count(*) n,max(latest_update_time) latest from data_update_status").first()
+  ]);
+  return JSON.stringify([quality,status]);
+}
+async function buildPublishedPublicSummary(db) {
+  const [dashboard,quality,homeOverview]=await Promise.all([
+    listDashboard(db),
+    listClassificationQuality(db, undefined), // bypass pre-existing per-colo revenue cache when publishing
+    typeof listHomeOverview==="function"?listHomeOverview(db):Promise.resolve({})
+  ]);
+  if(!dashboard?.trade_date || !dashboard?.flow_date || !quality?.stocks ||
+     !Array.isArray(quality?.datasets) || quality.datasets.some(r=>r.stats_unavailable) ||
+     !quality?.latest_dates) throw new Error("public_summary_snapshot_incomplete");
+  return {version:SUMMARY_VERSION,dashboard,quality,homeOverview};
+}
+async function markPublicSummaryDirty(db) {
+  try{
+    // Only mark if a seed exists; no heavy scans or write on ordinary GET.
+    await db.prepare("update public_summary_snapshot set dirty_since=? where id=1").bind(new Date().toISOString()).run();
+  } catch(error){if(!summaryMissingTable(error))console.warn("public_summary_dirty_failed",String(error?.message||error).slice(0,120));}
+}
+async function beginPublicSummaryMutation(db) {
+  try {
+    const token=crypto.randomUUID(), now=new Date().toISOString();
+    // D1 batch is atomic. Never proceed with a tracked mutation when this fails.
+    await db.batch([
+      db.prepare("insert into public_summary_mutations(token,started_at) values(?,?)").bind(token,now),
+      db.prepare("update public_summary_snapshot set dirty_since=? where id=1").bind(now),
+      db.prepare("update public_summary_config set mutation_generation=mutation_generation+1 where id=1")
+    ]);
+    return token;
+  } catch(error) {
+    if(summaryMissingTable(error)||((/no such table.*public_summary_mutations/i.test(String(error?.message||error))) && !(await summaryControl(db))))return null;throw error;
+  }
+}
+async function endPublicSummaryMutation(db, token) {
+  if(token)await db.prepare("delete from public_summary_mutations where token=?").bind(token).run();
+}
+async function activeSummaryMutations(db){
+  const row=await db.prepare("select count(*) n from public_summary_mutations").first();
+  return Number(row?.n||0);
+}
+async function publishPublicSummary(db,{seed=false,onlyDirty=false,build=buildPublishedPublicSummary,sourceVersion=summarySourceVersion,now=()=>new Date().toISOString()}={}) {
+  // Guard in-isolate concurrency; durable upsert prevents older builders replacing newer.
+  const running=summaryWrites.get(db);
+  if(running)return running;
+  const task=(async()=>{
+    const control=await summaryControl(db);
+    if(!control)return {status:"migration_required"};
+    if(!seed && !control.revision)return {status:"not_seeded"};
+    if(onlyDirty&&!control.dirty_since)return {status:"unchanged"};
+    if(await activeSummaryMutations(db))return {status:"mutation_pending"};
+    const start=now();
+    const before=await sourceVersion(db);
+    const payload=await build(db);
+    const after=await sourceVersion(db);
+    if(before!==after || (await summaryControl(db))?.mutation_generation!==control.mutation_generation || await activeSummaryMutations(db))return {status:"source_changed_during_build"};
+    const raw=JSON.stringify(payload);
+    if(new TextEncoder().encode(raw).byteLength>1000000)throw new Error("public_summary_snapshot_too_large");
+    const published=now();
+    const revision=published+"|"+start;
+    const result=await db.prepare(
+      "insert into public_summary_snapshot(id,build_started_at,published_at,revision,dirty_since,mutation_generation,payload) select 1,?,?,?,null,?,? where not exists (select 1 from public_summary_mutations) and (select mutation_generation from public_summary_config where id=1)=? "+
+      "on conflict(id) do update set build_started_at=excluded.build_started_at,published_at=excluded.published_at,revision=excluded.revision,dirty_since=null,mutation_generation=excluded.mutation_generation,payload=excluded.payload "+
+      "where excluded.build_started_at > public_summary_snapshot.build_started_at and "+
+      "(public_summary_snapshot.dirty_since is null or public_summary_snapshot.dirty_since<=excluded.build_started_at) and not exists (select 1 from public_summary_mutations)"
+    ).bind(start,published,revision,control.mutation_generation,raw,control.mutation_generation).run();
+    return {status:Number(result.meta?.changes||0)>0?"published":"superseded",published_at:published,bytes:new TextEncoder().encode(raw).byteLength};
+  })();
+  summaryWrites.set(db,task);
+  try{return await task;}finally{if(summaryWrites.get(db)===task)summaryWrites.delete(db);}
+}
+// Owner may request one initial seed in the D1 console. Only a successful natural
+// Taiwan official producer invokes this path; no public request can request/claim.
+async function claimAndPublishOwnerSeed(db,{build=buildPublishedPublicSummary,sourceVersion=summarySourceVersion}={}) {
+  const claim=crypto.randomUUID(),now=new Date().toISOString();
+  const result=await db.prepare("update public_summary_config set seed_state='claimed',seed_claimed_at=?,seed_claim_id=? where id=1 and enabled=0 and seed_state='requested' and seed_requested_at is not null and seed_claimed_at is null and seed_claim_id is null and not exists(select 1 from public_summary_snapshot) and not exists(select 1 from public_summary_mutations)").bind(now,claim).run();
+  if(!Number(result.meta?.changes||0))return {status:"no_owner_seed"};
+  let published;
+  try{
+    published=await publishPublicSummary(db,{seed:true,build,sourceVersion});
+    if(published.status!=="published")throw new Error("owner_seed_not_published");
+    await db.prepare("update public_summary_config set seed_state='published' where id=1 and seed_claim_id=? and seed_state='claimed'").bind(claim).run();
+    return published;
+  }catch(error){
+    // No automatic retry. If even this update fails, state stays claimed: owner
+    // must inspect the job/receipt, never guess or clear a live claim.
+    try{await db.prepare("update public_summary_config set seed_state='failed' where id=1 and seed_claim_id=? and seed_state='claimed'").bind(claim).run();}catch{}
+    console.warn("public_summary_owner_seed_failed");
+    return {status:"owner_seed_failed"};
+  }
+}
+async function refreshPublicSummaryAfterSuccess(db,{allowOwnerSeed=false}={}) {
+  try {
+    let result=await publishPublicSummary(db,{onlyDirty:true});
+    if(result.status==="not_seeded"&&allowOwnerSeed)result=await claimAndPublishOwnerSeed(db);
+    if(!["not_seeded","no_owner_seed"].includes(result.status))console.log(JSON.stringify({event:"public_summary_publish",...result}));
+    return result;
+  } catch(error) {
+    // Do not convert a successful official import to a failure if snapshot publication failed.
+    console.warn("public_summary_publish_failed",String(error?.message||error).slice(0,120));
+    return {status:"failed"};
+  }
+}
+async function activatePublicSummary(db, now=Date.now()) {
+  const row=await db.prepare("select published_at, revision, dirty_since, mutation_generation, payload from public_summary_snapshot where id=1").first();
+  if(!row)return {status:"not_seeded"};
+  summaryParse(row);
+  if(row.dirty_since||now-Date.parse(row.published_at)>900000||now<Date.parse(row.published_at)||!Number.isFinite(Date.parse(row.published_at)))return {status:"stale_seed"};
+  const result=await db.prepare("update public_summary_config set enabled=1 where id=1 and exists(select 1 from public_summary_snapshot where id=1 and revision=? and dirty_since is null and mutation_generation=public_summary_config.mutation_generation) and not exists(select 1 from public_summary_mutations)").bind(row.revision).run();
+  return {status:Number(result.meta?.changes||0)>0?"enabled":"superseded",revision:row.revision};
+}
+async function deactivatePublicSummary(db) {
+  await db.prepare("update public_summary_config set enabled=0 where id=1").run();
+  return {status:"disabled"};
+}
+function summaryFixedCacheRequest(request,url) {
+  // Only use on these fixed, publicly identical, parameter-free JSON endpoints.
+  // Preserve all other cache parameter policies, including protected routes.
+  const canonical=new URL(url);
+  canonical.search="";
+  canonical.searchParams.set("__summary_cache",SUMMARY_VERSION);
+  return new Request(canonical.href,{method:request.method,headers:request.headers});
+}
+
+async function summaryPublicRequest(request,url,db,ctx){
+  if(url.searchParams.has("sync_check")) {
+    const snapshot=await readPublishedPublicSummary(db,url.origin,ctx);
+    if(!snapshot)return request; // pre-activation only; legacy sync workflow until upgraded
+  }
+  return summaryFixedCacheRequest(request,url);
+}
 async function cachedResponse(request, ctx, factory, seconds = 300) {
   const startedAt = Date.now();
   if (request.method !== "GET" || !globalThis.caches?.default) {
@@ -1713,7 +1917,7 @@ async function cachedResponse(request, ctx, factory, seconds = 300) {
     });
   }
   const response = await factory();
-  if (response.ok) {
+  if (response.ok && response.headers.get("x-summary-stale")!=="1") {
     const headers = new Headers(response.headers);
     if (!headers.has("cache-control")) headers.set("cache-control", `public, max-age=0, must-revalidate, s-maxage=${seconds}`);
     headers.set("x-cache", "MISS");
@@ -1764,6 +1968,8 @@ function isAdminAuthorized(request, env) {
 
 const TPEX_SYNC_PATHS = new Set([
   "/api/tpex-sync/close-status",
+  "/api/tpex-sync/source-status",
+  "/api/tpex-sync/public-summary/complete",
   "/api/tpex-sync/daily-price",
   "/api/tpex-sync/stock-valuation",
   "/api/tpex-sync/institutional-flow",
@@ -7966,11 +8172,12 @@ function collectImportMetrics(value) {
   return metrics;
 }
 
-async function syncOfficialMarketData(db, payload = {}, env = {}) {
+async function syncOfficialMarketData(db, payload = {}, env = {}, {allowOwnerSeed=false}={}) {
   const startedAt = new Date().toISOString();
   const requestedTasks = Array.isArray(payload.tasks) && payload.tasks.length ? payload.tasks : ["daily-price", "stock-valuation", "monthly-revenue", "institutional-flow", "market-index", "dividend", "theme-candidates"];
   const tasks = new Set(requestedTasks);
   const summary = {};
+  let publicSummaryMutation=await beginPublicSummaryMutation(db);
   try {
     if (tasks.has("stock-basic") || tasks.has("all")) summary.stock_basic = await syncOfficialStockBasic(db, env);
     if (tasks.has("daily-price") || tasks.has("all")) summary.daily_price = await syncOfficialDailyPrice(db, payload, env);
@@ -8028,6 +8235,9 @@ async function syncOfficialMarketData(db, payload = {}, env = {}) {
       totalMetrics.changed,
       sourceErrors.length ? JSON.stringify(sourceErrors).slice(0, 1800) : null,
     );
+    await endPublicSummaryMutation(db,publicSummaryMutation);
+    publicSummaryMutation=null;
+    if (overallStatus === "success") await refreshPublicSummaryAfterSuccess(db,{allowOwnerSeed});
     return { status: overallStatus, tasks: requestedTasks, summary, metrics: totalMetrics, source_errors: sourceErrors };
   } catch (error) {
     await writeCrawlerLog(
@@ -8042,13 +8252,15 @@ async function syncOfficialMarketData(db, payload = {}, env = {}) {
       String(error && error.message ? error.message : error),
     );
     throw error;
-  }
+  } finally { await endPublicSummaryMutation(db,publicSummaryMutation); }
 }
 
 async function runScheduledUpdate(env, event, job) {
   const scheduledAt = new Date(event.scheduledTime || Date.now());
   let report;
   if (job.slot === "08:00") {
+    const globalSummaryToken=await beginPublicSummaryMutation(env.DB);
+    try {
     report = await syncGlobalMarketSnapshots(env.DB);
     const available = report.rows.filter((row) => row.status === "ok").length;
     await updateQualityStatus(env.DB, {
@@ -8073,7 +8285,9 @@ async function runScheduledUpdate(env, event, job) {
       report.rows.length,
       report.rows.filter((row) => row.status !== "ok").map((row) => row.symbol).join(",") || null,
     );
-  } else {
+    }finally{await endPublicSummaryMutation(env.DB,globalSummaryToken);}
+    // Taiwan holiday: global data updates are not a reason to scan Taiwan aggregates.
+      } else {
     report = await syncOfficialMarketData(env.DB, {
       crawler_name: job.name,
       tasks: job.tasks,
@@ -8085,7 +8299,7 @@ async function runScheduledUpdate(env, event, job) {
       index_months: job.indexMonths,
       trigger: "cloudflare-cron",
       cron: event.cron,
-    }, env);
+    }, env, {allowOwnerSeed:true});
   }
   const notifications = await sendScheduledUpdateNotifications(env.DB, env, job.slot, report, scheduledAt);
   return { job: job.name, slot: job.slot, report, notifications };
@@ -10053,8 +10267,14 @@ export default {
     if (rateLimitedResponse) return rateLimitedResponse;
     const db = env.DB;
     if (!db) return json({ error: "D1 binding missing" }, 500);
-
+    const summaryMutationRoute=(request.method==="POST"||request.method==="PATCH")&&(
+      /^\/api\/admin\/import\/(?:twse-stock-basic|twse-daily-price|stock-valuation|monthly-revenue|institutional-flow|theme-tags)$/.test(url.pathname)||
+      /^\/api\/admin\/(?:scores\/recompute|classifications\/\d{4}\/themes\/\d+|theme-candidates\/\d+\/review)$/.test(url.pathname));
+    const summaryHistoryMutation=/^\/api\/admin\/crawler\/(?:history-prices|revenue-history|institutional-history)$/.test(url.pathname)&&["GET","POST"].includes(request.method);
+    let summaryMutationToken=null, summaryRefreshRequested=false;
     try {
+      if(summaryMutationRoute||summaryHistoryMutation)summaryMutationToken=await beginPublicSummaryMutation(db);
+
       if (url.pathname === "/watchlist" && request.method === "GET") {
         return watchlistLedgerHtml(env);
       }
@@ -10407,6 +10627,7 @@ export default {
             set status = 'rejected', reviewed_by = ?, reviewed_at = ?, review_note = ?, updated_at = ?
             where id = ? and status = 'pending'
           `).bind(reviewedBy, now, reviewNote, now, candidateId).run();
+          summaryRefreshRequested=true;
           return json({ data: { id: candidateId, decision: "rejected" } });
         }
         const themeName = String(body.theme_name || candidate.theme_name).trim().slice(0, 80);
@@ -10459,6 +10680,7 @@ export default {
           where id = ? and status = 'pending'
         `).bind(themeName, theme.id, reviewedBy, now, reviewNote, now, candidateId).run();
         const themeScore = await recomputeVerifiedThemeScores(db);
+        summaryRefreshRequested=true;
         return json({ data: { id: candidateId, decision: "approved", theme_id: theme.id, theme_name: themeName, stock_links_created: linksCreated, theme_score: themeScore } });
       }
 
@@ -10516,6 +10738,7 @@ export default {
           String(body.reviewed_by || "admin").slice(0, 120),
           now,
         ).run();
+        summaryRefreshRequested=true;
         return json({ data: { stock_code: stockCode, theme_id: Number(themeId), decision, confidence_score: confidence } });
       }
 
@@ -10719,12 +10942,13 @@ export default {
       }
 
       if (url.pathname === "/api/market/dashboard") {
-        return await cachedResponse(request, ctx, async () => {
-          const data = await listDashboard(db);
-          return jsonWithHeaders(
-            { data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } },
-            { "cache-control": "public, max-age=300, s-maxage=300" },
-          );
+        const snapshot=await readPublishedPublicSummary(db,url.origin,ctx);
+        // Do not cache active endpoint responses independently: A and B must use a shared generation.
+        if(snapshot)return jsonWithHeaders({data:snapshot.data.dashboard,meta:summaryMeta(snapshot)},{"cache-control":"no-store",...summaryHeaders(snapshot),"x-cache":"BYPASS"});
+        const legacyKey=url.searchParams.has("sync_check")?request:summaryFixedCacheRequest(request,url);
+        return await cachedResponse(legacyKey,ctx,async()=>{
+          const data=await listDashboard(db);
+          return jsonWithHeaders({data,meta:summaryMeta(null)},{"cache-control":"public,max-age=300,s-maxage=300"});
         });
       }
 
@@ -10760,12 +10984,13 @@ export default {
       }
 
       if (url.pathname === "/api/classifications/quality") {
-        return await cachedResponse(request, ctx, async () => {
-          const data = await listClassificationQuality(db);
-          return jsonWithHeaders(
-            { data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false, taxonomy_version: TAXONOMY_VERSION } },
-            { "cache-control": "public, max-age=300, s-maxage=300" },
-          );
+        const snapshot=await readPublishedPublicSummary(db,url.origin,ctx);
+        // Do not cache active endpoint responses independently: A and B must use a shared generation.
+        if(snapshot)return jsonWithHeaders({data:snapshot.data.quality,meta:summaryMeta(snapshot, {taxonomy_version:TAXONOMY_VERSION})},{"cache-control":"no-store",...summaryHeaders(snapshot),"x-cache":"BYPASS"});
+        const legacyKey=url.searchParams.has("sync_check")?request:summaryFixedCacheRequest(request,url);
+        return await cachedResponse(legacyKey,ctx,async()=>{
+          const data=await listClassificationQuality(db, url.origin);
+          return jsonWithHeaders({data,meta:summaryMeta(null, {taxonomy_version:TAXONOMY_VERSION})},{"cache-control":"public,max-age=300,s-maxage=300"});
         });
       }
 
@@ -10774,6 +10999,17 @@ export default {
         return json({ data: { status }, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } });
       }
 
+      if (url.pathname === "/api/admin/public-summary" && request.method === "POST") {
+        const input=await request.json().catch(()=>({}));
+        let result;
+        try {
+        if(input.action==="seed")result=await publishPublicSummary(db,{seed:true});
+        else if(input.action==="activate")result=await activatePublicSummary(db);
+        else if(input.action==="deactivate")result=await deactivatePublicSummary(db);
+        else return json({error:"invalid action"},400);
+        }catch(error){console.warn("public_summary_control_failed",String(error?.message||error).slice(0,120));return jsonWithHeaders({error:"public_summary_control_unavailable"},{"cache-control":"no-store"},503);}
+        return jsonWithHeaders({data:result},{"cache-control":"no-store"},["published","enabled","disabled"].includes(result.status)?200:409);
+      }
       if (url.pathname === "/api/admin/crawler/run" && request.method === "POST") {
         const payload = await request.json().catch(() => ({}));
         if (payload.wait === true) {
@@ -10788,6 +11024,7 @@ export default {
       if (url.pathname === "/api/admin/scores/recompute" && request.method === "POST") {
         const themeScore = await recomputeVerifiedThemeScores(db);
         const stockScore = await recomputeAvailableStockScores(db);
+        summaryRefreshRequested=true;
         return json({
           data: { theme_score: themeScore, stock_score: stockScore },
           meta: { updated_at: new Date().toISOString(), source: "available-data-score-v1", is_realtime: false },
@@ -10816,12 +11053,14 @@ export default {
       if (url.pathname === "/api/admin/import/twse-stock-basic" && request.method === "POST") {
         const payload = await request.json();
         const data = await importStockBasicRows(db, payload);
+        summaryRefreshRequested=!data?.error;
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } });
       }
 
       if (url.pathname === "/api/admin/import/twse-daily-price" && request.method === "POST") {
         const payload = await request.json();
         const data = await importDailyPriceRows(db, payload);
+        summaryRefreshRequested=!data?.error;
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } });
       }
 
@@ -10836,18 +11075,21 @@ export default {
           ? payload.rows.slice(0, 2500).map((row) => ({ ...row, market_type: forcedMarketType || row.market_type }))
           : [];
         const data = await importStockValuationRows(db, rows, []);
+        summaryRefreshRequested=!data?.error;
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "protected-official-valuation-import", is_realtime: false } });
       }
 
       if (url.pathname === "/api/admin/import/monthly-revenue" && request.method === "POST") {
         const payload = await request.json();
         const data = await importMonthlyRevenueRows(db, payload);
+        summaryRefreshRequested=!data?.error;
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } });
       }
 
       if (url.pathname === "/api/admin/import/institutional-flow" && request.method === "POST") {
         const payload = await request.json();
         const data = await importInstitutionalFlowRows(db, payload);
+        summaryRefreshRequested=!data?.error;
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } });
       }
 
@@ -10857,11 +11099,18 @@ export default {
         const ready = row?.status === "success" && row.latest_data_date === day && row.expected_stocks > 0 && row.covered_stocks >= 0.8 * row.expected_stocks;
         return jsonWithHeaders({data:{day, otc_ready:ready, expected_stocks:await expectedStockCount(db, "上櫃")}}, {"cache-control":"no-store"});
       }
+      if (url.pathname === "/api/tpex-sync/source-status" && request.method === "POST") {
+        const input=await request.json().catch(()=>({}));
+        if(!["daily_price","institutional_flow"].includes(input.data_type))return json({error:"unsupported data_type"},400);
+        const {results}=await db.prepare("select id,data_type,market_scope,source,latest_data_date,status,record_count,covered_stocks,expected_stocks,is_demo,note,updated_at from (select d.*,row_number() over(partition by market_scope order by updated_at desc,id desc) as rn from data_quality_status d where data_type=? and market_scope in ('\u4E0A\u5E02','\u4E0A\u6AC3')) where rn=1 order by market_scope").bind(input.data_type).all();
+        return jsonWithHeaders({data:{source_status:results||[]},meta:{source:"cloudflare-d1-status",updated_at:new Date().toISOString()}},{"cache-control":"no-store"});
+      }
       if (url.pathname === "/api/tpex-sync/daily-price" && request.method === "POST") {
         const payload = await request.json().catch(() => ({}));
         const received = Array.isArray(payload.rows) ? payload.rows.slice(0, 2500) : [];
         const rows = received.filter((row) => ["上櫃", "興櫃"].includes(row?.market_type));
         if (!rows.length || rows.length !== received.length) return json({ error: "TPEx daily-price rows must be 上櫃 or 興櫃 only" }, 400);
+        summaryMutationToken=await beginPublicSummaryMutation(db);
         const data = await importDailyPriceRows(db, {
           rows,
           source: "TPEx OpenAPI external sync",
@@ -10877,6 +11126,7 @@ export default {
         const received = Array.isArray(payload.rows) ? payload.rows.slice(0, 2500) : [];
         if (!received.length) return json({ error: "TPEx valuation rows are required" }, 400);
         const rows = received.map((row) => ({ ...row, market_type: "上櫃", source: "TPEx OpenAPI external sync" }));
+        summaryMutationToken=await beginPublicSummaryMutation(db);
         const data = await importStockValuationRows(db, rows, [], "上櫃");
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "restricted-tpex-sync", is_realtime: false } });
       }
@@ -10886,6 +11136,7 @@ export default {
         const received = Array.isArray(payload.rows) ? payload.rows.slice(0, 2500) : [];
         if (!received.length) return json({ error: "TPEx institutional-flow rows are required" }, 400);
         const rows = received.map((row) => ({ ...row, market_type: "上櫃", source: "TPEx OpenAPI external sync" }));
+        summaryMutationToken=await beginPublicSummaryMutation(db);
         const data = await importInstitutionalFlowRows(db, {
           rows,
           source: "TPEx OpenAPI external sync",
@@ -10896,15 +11147,23 @@ export default {
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "restricted-tpex-sync", is_realtime: false } });
       }
 
+      if (url.pathname === "/api/tpex-sync/public-summary/complete" && request.method === "POST") {
+        const result=await refreshPublicSummaryAfterSuccess(db);
+        const ok=["published","unchanged","not_seeded","migration_required"].includes(result.status);
+        return jsonWithHeaders({data:result},{"cache-control":"no-store"},ok?200:(result.status==="failed"?503:409));
+      }
       if (url.pathname === "/api/tpex-sync/complete" && request.method === "POST") {
+        summaryMutationToken=await beginPublicSummaryMutation(db);
         const themeScore = await recomputeVerifiedThemeScores(db);
         const stockScore = await recomputeAvailableStockScores(db);
+        summaryRefreshRequested=true;
         return json({ data: { theme_score: themeScore, stock_score: stockScore }, meta: { updated_at: new Date().toISOString(), source: "restricted-tpex-sync", is_realtime: false } });
       }
 
       if (url.pathname === "/api/admin/import/theme-tags" && request.method === "POST") {
         const payload = await request.json();
         const data = await importThemeTagRows(db, payload);
+        summaryRefreshRequested=!data?.error;
         return json({ data, meta: { updated_at: new Date().toISOString(), source: "cloudflare-d1", is_realtime: false } });
       }
 
@@ -10934,6 +11193,7 @@ export default {
       const page = pageRoutes.get(url.pathname);
       if (!page || request.method !== "GET") return json({ error: "not found" }, 404);
 
+      const publicSummary = ["home","market","research","data"].includes(page) ? await readPublishedPublicSummary(db,url.origin,ctx) : null;
       const renderPage = async () => {
         const queryStartedAt = Date.now();
         const dashboardUrl = new URL(url);
@@ -10953,8 +11213,8 @@ export default {
           needsStocks ? listStocks(db, dashboardUrl) : Promise.resolve([]),
           needsThemes ? listThemeScores(db) : Promise.resolve([]),
           listStatus(db),
-          needsDashboard ? listDashboard(db) : Promise.resolve({}),
-          needsQuality ? listClassificationQuality(db) : Promise.resolve({}),
+          needsDashboard ? (publicSummary ? Promise.resolve(publicSummary.data.dashboard) : listDashboard(db)) : Promise.resolve({}),
+          needsQuality ? (publicSummary ? Promise.resolve(publicSummary.data.quality) : listClassificationQuality(db)) : Promise.resolve({}),
         ]);
         const queryDuration = Date.now() - queryStartedAt;
         const renderStartedAt = Date.now();
@@ -10969,13 +11229,23 @@ export default {
           quality,
           page,
         );
-        return responseWithHeaders(response, {
+        const pendingResponse = publicSummary && (publicSummary.stale||publicSummary.dirty_since) ? new Response((await response.text()).replace(/<body(?:\s[^>]*)?>/i,body=>body+'<aside role="status" style="padding:10px;background:#fff4dd;color:#452800;text-align:center">資料為已發佈快照，新資料尚未完成驗收。快照時間：'+new Date(publicSummary.published_at).toISOString()+'</aside>'),{status:response.status,headers:response.headers}) : response;
+        return responseWithHeaders(pendingResponse, {
+          ...summaryHeaders(publicSummary),
           "server-timing": `db;dur=${queryDuration}, render;dur=${Date.now() - renderStartedAt}`,
         });
       };
-      return await cachedResponse(request, ctx, renderPage);
+      if(!publicSummary)return await cachedResponse(request,ctx,renderPage);
+      if(publicSummary.stale)return await renderPage();
+      const revisionUrl=new URL(request.url);
+      revisionUrl.searchParams.set("__summary_generation",publicSummary.revision+"|"+(publicSummary.dirty_since||"clean"));
+      const revisionResponse=await cachedResponse(new Request(revisionUrl.href,{method:request.method,headers:request.headers}),ctx,renderPage);
+      return responseWithHeaders(revisionResponse,{"cache-control":"no-store"});
     } catch (error) {
       const message = error && error.stack ? error.stack : String(error);
+      if (request.method === "GET" && String(error?.message||error).includes("public_summary_snapshot_invalid")) {
+        return jsonWithHeaders({error:"public_summary_snapshot_unavailable"},{"cache-control":"no-store","retry-after":"300"},503);
+      }
       if (request.method === "GET" && PUBLIC_PAGE_PATHS.has(url.pathname) && isD1DailyReadLimitError(error)) {
         return d1DailyReadLimitHtml();
       }
@@ -10988,6 +11258,12 @@ export default {
         // Avoid masking the original error.
       }
       return json({ error: "internal server error" }, 500);
+    } finally {
+      if(summaryMutationToken){
+        try {await endPublicSummaryMutation(db,summaryMutationToken);}
+        catch(error){console.warn("public_summary_mutation_release_failed",String(error?.message||error).slice(0,120));summaryRefreshRequested=false;}
+      }
+      if(summaryRefreshRequested)await refreshPublicSummaryAfterSuccess(db);
     }
   },
   async scheduled(event, env, ctx) {
@@ -11022,3 +11298,5 @@ export {
   normalizeYahooIndexResult,
   notificationEmailContent,
 };
+
+export {readPublishedPublicSummary,publishPublicSummary,activatePublicSummary,deactivatePublicSummary,markPublicSummaryDirty,summaryFixedCacheRequest,summaryMeta,beginPublicSummaryMutation,endPublicSummaryMutation,summaryPublicRequest,claimAndPublishOwnerSeed};

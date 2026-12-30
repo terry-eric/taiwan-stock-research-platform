@@ -1,0 +1,44 @@
+-- Example only. Run in approved D1 owner console after reset / production gate.
+-- Step 1 request one seed, no forced import:
+UPDATE public_summary_config
+SET seed_requested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),seed_state='requested',
+    seed_claimed_at=NULL,seed_claim_id=NULL
+WHERE id=1 AND enabled=0 AND seed_state='idle'
+  AND NOT EXISTS(SELECT 1 FROM public_summary_snapshot)
+  AND NOT EXISTS(SELECT 1 FROM public_summary_mutations);
+-- Check row count exactly 1; wait one natural official Cloudflare Taiwan sync.
+-- Owner examines the resulting payload dates, bytes, prior direct output and source status.
+SELECT c.enabled,c.seed_state,c.seed_requested_at,c.seed_claimed_at,
+       c.mutation_generation AS current_generation,s.mutation_generation AS published_generation,
+       s.revision,s.published_at,s.dirty_since,length(CAST(s.payload AS BLOB)) AS bytes,
+       json_extract(s.payload,'$.dashboard.trade_date') AS trade_date,
+       json_extract(s.payload,'$.dashboard.flow_date') AS flow_date,
+       json_extract(s.payload,'$.quality.latest_dates.latest_price_date') AS price_date
+FROM public_summary_config c LEFT JOIN public_summary_snapshot s ON c.id=s.id WHERE c.id=1;
+-- Step 2 after owner verifies dates and full normalized payload parity, replace
+-- placeholders with exact verified values; never activate unknown or stale data.
+UPDATE public_summary_config
+SET enabled=1
+WHERE id=1 AND enabled=0 AND seed_state='published'
+  AND NOT EXISTS(SELECT 1 FROM public_summary_mutations)
+  AND EXISTS (
+    SELECT 1 FROM public_summary_snapshot s
+    WHERE s.id=public_summary_config.id
+      AND s.mutation_generation=public_summary_config.mutation_generation
+      AND s.revision='REPLACE_VERIFIED_REVISION'
+      AND s.published_at='REPLACE_VERIFIED_PUBLISHED_AT'
+      AND s.dirty_since IS NULL
+      AND julianday('now') BETWEEN julianday(s.published_at)
+                               AND julianday(s.published_at)+15.0/1440.0
+      AND length(CAST(s.payload AS BLOB)) BETWEEN 1 AND 1000000
+      AND json_valid(s.payload)=1
+      AND json_extract(s.payload,'$.version')='public-summary-r1'
+      AND json_extract(s.payload,'$.dashboard.trade_date')='REPLACE_VERIFIED_TRADE_DATE'
+      AND json_extract(s.payload,'$.dashboard.flow_date')='REPLACE_VERIFIED_FLOW_DATE'
+      AND json_extract(s.payload,'$.quality.latest_dates.latest_price_date')='REPLACE_VERIFIED_PRICE_DATE'
+      AND json_type(s.payload,'$.quality.datasets')='array'
+      AND json_type(s.payload,'$.homeOverview')='object'
+      AND NOT EXISTS(SELECT 1 FROM json_each(s.payload,'$.quality.datasets') WHERE json_extract(value,'$.stats_unavailable')=1)
+  );
+-- Verify affected row count 1; if 0 do not weaken guard. Wait for next validated seed.
+-- Rollback only with explicit owner approval: UPDATE public_summary_config SET enabled=0 WHERE id=1;
