@@ -229,3 +229,16 @@ test('close and flow catch-up together complete only once', async () => {
     send:async(path)=>{calls.push(path);return {latest_data_date:day,received:1,changed:1,unchanged:0,skipped:0}}});
   assert.deepEqual(calls,['/api/tpex-sync/institutional-flow','/api/tpex-sync/complete']);
 });
+
+test('snapshot-only finalization once for confirmed non-score audit and none for failed source', async () => {
+ let published=0, completions=0;
+ const state={load:async()=>stockFixture,log:()=>{},publishSummary:async()=>{published++},send:async(path)=>{if(path==='/api/tpex-sync/complete')completions++;return {changed:path.includes('stock-valuation')?1:0}}};
+ await runSync(state);
+ assert.equal(published,1);assert.equal(completions,0);
+ published=0;
+ await runSync({...state,send:async()=>({changed:0})});
+ assert.equal(published,1); // acknowledged producer updated quality; dirty-only backend is no-op when clean.
+ published=0;
+ await assert.rejects(runSync({...state,send:async(path)=>{if(path.includes('stock-valuation'))throw Error('unavailable');return {changed:0}}}));
+ assert.equal(published,0);assert.equal(completions,0);
+});

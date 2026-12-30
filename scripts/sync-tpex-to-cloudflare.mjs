@@ -157,14 +157,9 @@ function latestDate(rows) {
 }
 
 async function sourceCoverage(dataType) {
-  const url = new URL('/api/classifications/quality', WORKER_BASE_URL);
-  url.searchParams.set('sync_check', String(Date.now()));
-  const response = await fetch(url, {
-    headers: { 'cache-control': 'no-cache' },
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!response.ok) throw new Error('Source coverage check failed: HTTP ' + response.status);
-  const status = (await response.json()).data?.source_status;
+  // Dedicated protected live status prevents public cache-busting and stale
+  // snapshot data from incorrectly declaring an import ready.
+  const status = (await post('/api/tpex-sync/source-status', {data_type:dataType})).source_status;
   if (!Array.isArray(status)) throw new Error('Source coverage response is invalid');
   const marketCoverage = market => status.find(row =>
     row.data_type === dataType && row.market_scope === market
@@ -212,10 +207,11 @@ export async function fillMissingInstitutional({
   const after = await readDates();
   if (after.twse !== day || after.tpex !== day) throw new Error('TPEx institutional date not confirmed after import');
   if (result.changed > 0 || closeChanged || retryCompletion) await send('/api/tpex-sync/complete', {});
+  else if(send===post)await send('/api/tpex-sync/public-summary/complete',{});
   return {status:'imported', day, received:result.received, changed:result.changed, skipped:result.skipped};
 }
 
-export async function runSync({load = officialJson, send = post, log = console.log, retryCompletion = false} = {}) {
+export async function runSync({load = officialJson, send = post, log = console.log, retryCompletion = false, publishSummary = send===post?()=>post("/api/tpex-sync/public-summary/complete",{}):async()=>null} = {}) {
   const jobs = [
     ['dailyPrice','daily-price',normalizeOtcPrice], ['emergingPrice','daily-price',normalizeEmergingPrice],
     ['valuation','stock-valuation',normalizeValuation], ['institutional','institutional-flow',normalizeInstitutional],
@@ -251,6 +247,7 @@ export async function runSync({load = officialJson, send = post, log = console.l
   }
   const recompute = scoreInputChanged || uncertainScoreWrite || (retryCompletion && !errors.length);
   if (recompute) results.scores = await send('/api/tpex-sync/complete', {});
+  else if (!errors.length && Object.keys(results).length) await publishSummary();
   log(JSON.stringify({event:'tpex_external_sync',changed,uncertainWrite,scoreInputChanged,uncertainScoreWrite,score_recomputed:recompute,errors,results}));
   if (errors.length) throw new Error('Failed sources: ' + errors.join(', '));
   return {changed,results};
@@ -357,6 +354,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (close.status === 'official_date_pending') process.exitCode = 1;
       // The explicit close-date workflow has no independent institutional step.
       else if (closeChanged || Number(process.env.GITHUB_RUN_ATTEMPT) > 1) await post('/api/tpex-sync/complete', {});
+      else if(close.status==='imported')await post('/api/tpex-sync/public-summary/complete',{});
     } else if (!delayedDay) await auditAfterClose(close);
   } else await runSync({retryCompletion: Number(process.env.GITHUB_RUN_ATTEMPT) > 1});
 }
